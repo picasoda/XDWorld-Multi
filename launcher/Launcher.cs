@@ -1,7 +1,8 @@
 ﻿// XDWorld-Multi 실행기 (exe)
-// - GitHub 최신 커밋 확인 → 바뀌었으면 zip 으로 받아 설치 폴더에 덮어쓰기
-// - 설치 폴더의 파일을 내 PC(localhost) 에서만 열리는 서버로 제공 → 브라우저로 그림판 열기
-// - 창에서 설치 위치·버전·업데이트 상태를 보고, 준비가 끝나면 방 만들기 / 방 코드 입장
+// - 실행기는 사용자가 둔 그 자리에서만 실행·업데이트됨 (복사본·바로가기를 만들지 않음)
+// - 그림판 파일(index.html, xdworld/, resource/)은 데이터 폴더에 받음. 기본 %LOCALAPPDATA%\XDWorld-Multi
+// - GitHub 최신 커밋 확인 → 바뀌었으면 zip 으로 받아 데이터 폴더를 갱신, 실행기 자신도 그 자리에서 교체
+// - 데이터 폴더 파일을 내 PC(localhost) 에서만 열리는 서버로 제공 → 창의 버튼으로 방 만들기 / 방 코드 입장
 // 빌드: launcher\build.ps1 (Windows 기본 C# 컴파일러, .NET Framework 4.x, C# 5 문법)
 using System;
 using System.Collections.Generic;
@@ -19,8 +20,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("XDWorld-Multi 실행기")]
 [assembly: AssemblyProduct("XDWorld-Multi")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Program
 {
@@ -38,16 +39,17 @@ class UpdateResult
 {
     public bool Ok;
     public string Message;
-    public bool LauncherReplaced;   // 실행 중인 exe 자신이 새 버전으로 바뀜 → 다시 시작 필요
+    public bool LauncherReplaced;   // 실행 중인 exe 가 그 자리에서 새 버전으로 바뀜 → 다시 시작 필요
 }
 
-/* 설치 폴더, 버전, 업데이트 */
+/* 데이터 폴더, 버전, 업데이트 */
 class AppFiles
 {
     public const string Repo = "picasoda/XDWorld-Multi";
     public const string Branch = "main";
     public const string ExeName = "XDWorld-Multi.exe";
     const string RegKey = @"Software\XDWorld-Multi";
+    static readonly string[] RuntimePaths = { "index.html", "xdworld\\", "resource\\" };   // 데이터 폴더에 받는 것
     static readonly object UpdateLock = new object();
 
     public string Dir;
@@ -55,6 +57,7 @@ class AppFiles
 
     public static string ExePath { get { return Path.GetFullPath(Application.ExecutablePath); } }
     public static string ExeDir { get { return Path.GetDirectoryName(ExePath); } }
+    static bool ExeIsDev { get { return Directory.Exists(Path.Combine(ExeDir, ".git")); } }
     public static string DefaultDir
     {
         get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "XDWorld-Multi"); }
@@ -64,8 +67,7 @@ class AppFiles
     {
         var a = new AppFiles();
         if (overrideDir != null) a.Dir = Path.GetFullPath(overrideDir);
-        else if (Directory.Exists(Path.Combine(ExeDir, ".git"))) a.Dir = ExeDir;
-        else if (File.Exists(Path.Combine(ExeDir, ".version"))) a.Dir = ExeDir;   // 설치 폴더 안의 exe
+        else if (ExeIsDev) a.Dir = ExeDir;
         else a.Dir = LoadSavedDir() ?? DefaultDir;
         a.Dev = Directory.Exists(Path.Combine(a.Dir, ".git"));
         return a;
@@ -194,21 +196,35 @@ class AppFiles
                 string extracted = Path.Combine(temp, "x");
                 ZipFile.ExtractToDirectory(zip, extracted);
                 string root = Directory.GetDirectories(extracted)[0];
+
+                // 그림판 실행에 필요한 파일만 데이터 폴더로
                 foreach (string src in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
                 {
-                    string dest = Path.Combine(Dir, src.Substring(root.Length + 1));
+                    string rel = src.Substring(root.Length + 1);
+                    bool needed = false;
+                    foreach (string p in RuntimePaths)
+                        if (rel.Equals(p, StringComparison.OrdinalIgnoreCase) || rel.StartsWith(p, StringComparison.OrdinalIgnoreCase)) needed = true;
+                    if (!needed) continue;
+                    string dest = Path.Combine(Dir, rel);
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
-                    if (string.Equals(Path.GetFullPath(dest), ExePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        // 실행 중인 exe 는 덮어쓸 수 없지만 이름은 바꿀 수 있음 → .old 로 비키고 새 파일 넣기
-                        if (FilesEqual(src, dest)) continue;
-                        string old = dest + ".old";
-                        if (File.Exists(old)) File.Delete(old);
-                        File.Move(dest, old);
-                        r.LauncherReplaced = true;
-                    }
                     File.Copy(src, dest, true);
                 }
+
+                // 실행기 자신은 그 자리에서 교체. 실행 중인 exe 는 덮어쓸 수 없지만 이름은 바꿀 수 있음 → .old 로 비키고 새 파일 넣기
+                string newExe = Path.Combine(root, ExeName);
+                if (!ExeIsDev && File.Exists(newExe) && !FilesEqual(newExe, ExePath))
+                {
+                    try
+                    {
+                        string old = ExePath + ".old";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(ExePath, old);
+                        File.Copy(newExe, ExePath);
+                        r.LauncherReplaced = true;
+                    }
+                    catch { }   // 쓸 수 없는 위치면 실행기는 그대로 두고 그림판만 업데이트
+                }
+
                 File.WriteAllText(VersionFile, latest);
                 r.Ok = true;
                 r.Message = "업데이트 완료";
@@ -235,20 +251,18 @@ class AppFiles
     }
 
     /* 지난번 업데이트에서 비켜 둔 옛 실행기 지우기 */
-    public void CleanupOld()
+    public static void CleanupOld()
     {
-        foreach (string dir in new[] { Dir, ExeDir })
+        try
         {
-            try
-            {
-                foreach (string f in Directory.GetFiles(dir, "*.old")) { try { File.Delete(f); } catch { } }
-            }
-            catch { }
+            string old = ExePath + ".old";
+            if (File.Exists(old)) File.Delete(old);
         }
+        catch { }
     }
 }
 
-/* 설치 폴더 파일을 내 PC 에서만 제공하는 서버 + 페이지가 쓰는 /launcher/info, /launcher/update */
+/* 데이터 폴더 파일을 내 PC 에서만 제공하는 서버 + 페이지가 쓰는 /launcher/info, /launcher/update */
 class FileServer
 {
     static readonly string[] PublicPaths = { "/index.html", "/xdworld/", "/resource/" };
@@ -261,7 +275,7 @@ class FileServer
 
     HttpListener listener;
     public int Port;
-    public Func<AppFiles> Files;            // 설치 폴더가 바뀔 수 있어서 매번 물어봄
+    public Func<AppFiles> Files;            // 데이터 폴더가 바뀔 수 있어서 매번 물어봄
     public Func<UpdateResult> RunUpdate;    // 페이지의 [업데이트] 버튼
 
     public bool Start()
@@ -370,15 +384,14 @@ class LauncherForm : Form
 {
     AppFiles files;
     readonly FileServer server = new FileServer();
-    readonly bool testMode;          // --test: 창을 숨기고 바로가기·넘겨주기 안 함 (자동 시험용)
-    readonly string overrideDir;     // --dir 경로: 설치 위치 지정 (시험용, 저장 안 함)
-    readonly string removeOriginal;  // --remove-original 경로: 설치를 마친 뒤 처음 받은 exe 지우기
+    readonly bool testMode;          // --test: 창을 숨김 (자동 시험용)
+    readonly string overrideDir;     // --dir 경로: 데이터 폴더 지정 (시험용, 저장 안 함)
     bool busy;
 
     TextBox txtDir, txtCode;
     Label lblCurrent, lblLatest, lblStatus;
     ProgressBar progress;
-    Button btnChange, btnOpenDir, btnCheck, btnShortcut, btnHost, btnJoin, btnSolo;
+    Button btnChange, btnOpenDir, btnCheck, btnHost, btnJoin, btnSolo;
     GroupBox grpRoom;
 
     public LauncherForm(string[] args)
@@ -387,7 +400,6 @@ class LauncherForm : Form
         {
             if (args[i] == "--test") testMode = true;
             if (args[i] == "--dir" && i + 1 < args.Length) overrideDir = args[++i];
-            if (args[i] == "--remove-original" && i + 1 < args.Length) removeOriginal = args[++i];
         }
         files = AppFiles.Resolve(overrideDir);
         server.Files = delegate { return files; };
@@ -408,12 +420,12 @@ class LauncherForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(500, 330);
+        ClientSize = new Size(500, 300);
 
         var title = new Label { Text = "XDWorld-Multi", Font = new Font("맑은 고딕", 15f, FontStyle.Bold), Location = new Point(16, 12), AutoSize = true };
         Controls.Add(title);
 
-        Controls.Add(new Label { Text = "설치 위치", Location = new Point(16, 58), AutoSize = true });
+        Controls.Add(new Label { Text = "파일 위치", Location = new Point(16, 58), AutoSize = true });
         txtDir = new TextBox { Location = new Point(90, 55), Width = 238, ReadOnly = true };
         btnChange = new Button { Text = "변경", Location = new Point(334, 53), Width = 60 };
         btnOpenDir = new Button { Text = "폴더 열기", Location = new Point(400, 53), Width = 84 };
@@ -446,10 +458,7 @@ class LauncherForm : Form
         grpRoom.Controls.AddRange(new Control[] { btnHost, txtCode, btnJoin, btnSolo, hint });
         Controls.Add(grpRoom);
 
-        btnShortcut = new Button { Text = "바탕화면 바로가기", Location = new Point(16, 280), Width = 140 };
-        btnShortcut.Click += delegate { CreateShortcut(true); };
-        Controls.Add(btnShortcut);
-        Controls.Add(new Label { Text = "이 창을 닫으면 그림판이 멈춰요 (최소화는 괜찮아요)", Location = new Point(166, 286), AutoSize = true, ForeColor = Color.DimGray });
+        Controls.Add(new Label { Text = "이 창을 닫으면 그림판이 멈춰요 (최소화는 괜찮아요)", Location = new Point(16, 274), AutoSize = true, ForeColor = Color.DimGray });
 
         RefreshInfo();
     }
@@ -457,7 +466,7 @@ class LauncherForm : Form
     void RefreshInfo()
     {
         txtDir.Text = files.Dir + (files.Dev ? "  (개발 폴더)" : "");
-        lblCurrent.Text = files.Installed ? files.ShortVersion() : "설치 안 됨";
+        lblCurrent.Text = files.Installed ? files.ShortVersion() : "받기 전";
         btnChange.Enabled = !files.Dev && !busy;
         btnCheck.Enabled = !busy;
     }
@@ -484,36 +493,11 @@ class LauncherForm : Form
     protected override async void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        files.CleanupOld();
-        bool removed = await Task.Run(() => RemoveOriginal());
+        AppFiles.CleanupOld();
         await RunUpdateAsync();
-        if (removed) lblStatus.Text += " · 처음 받은 실행기는 지웠어요 (바탕화면 바로가기로 실행)";
     }
 
-    /* 다운로드·바탕화면 등에서 처음 실행한 exe 를 지움. 그 exe 가 끝날 때까지 잠깐 기다림.
-       이 실행기(XDWorld-Multi)인 것이 확실할 때만 지움 */
-    bool RemoveOriginal()
-    {
-        if (string.IsNullOrEmpty(removeOriginal)) return false;
-        string path;
-        try { path = Path.GetFullPath(removeOriginal); } catch { return false; }
-        if (string.Equals(path, AppFiles.ExePath, StringComparison.OrdinalIgnoreCase)) return false;
-        if (!Path.GetFileName(path).Equals(AppFiles.ExeName, StringComparison.OrdinalIgnoreCase)) return false;
-        for (int i = 0; i < 40; i++)
-        {
-            try
-            {
-                if (!File.Exists(path)) return i > 0;
-                if (FileVersionInfo.GetVersionInfo(path).ProductName != "XDWorld-Multi") return false;
-                File.Delete(path);
-                return true;
-            }
-            catch { Thread.Sleep(250); }   // 아직 실행 중이면 지울 수 없음 → 최대 10초 대기
-        }
-        return false;
-    }
-
-    /* 업데이트 → (필요하면 실행기 넘겨주기) → 서버 켜기 → 방 기능 열기 */
+    /* 업데이트 → (실행기가 바뀌었으면 다시 시작) → 서버 켜기 → 방 기능 열기 */
     async Task RunUpdateAsync()
     {
         if (busy) return;
@@ -529,29 +513,16 @@ class LauncherForm : Form
         {
             SetStatus(100, "실행기가 새 버전으로 바뀌어 다시 시작합니다…");
             await Task.Delay(800);
-            Restart(AppFiles.ExePath);
-            return;
-        }
-        // 내려받은 exe(다운로드 폴더 등)로 처음 설치한 경우: 설치 폴더의 실행기로 넘겨주고 바탕화면 바로가기
-        string installedExe = Path.Combine(files.Dir, AppFiles.ExeName);
-        bool runningOutside = !string.Equals(Path.GetDirectoryName(AppFiles.ExePath), files.Dir, StringComparison.OrdinalIgnoreCase);
-        if (r.Ok && runningOutside && !files.Dev && File.Exists(installedExe))
-        {
-            if (overrideDir == null) AppFiles.SaveDir(files.Dir);
-            CreateShortcut(false);
-            SetStatus(100, "설치 완료. 설치 폴더의 실행기로 다시 시작합니다…");
-            await Task.Delay(800);
-            string args = "--remove-original \"" + AppFiles.ExePath + "\"";
-            if (testMode) args += " --test";
-            if (overrideDir != null) args += " --dir \"" + files.Dir + "\"";
-            Restart(installedExe, args);
+            server.Stop();
+            try { Process.Start(AppFiles.ExePath); } catch { }
+            Close();
             return;
         }
 
         RefreshInfo();
         if (!files.Installed)
         {
-            SetStatus(0, r.Message + " · 프로그램 파일이 없어 실행할 수 없어요. [업데이트 확인]으로 다시 시도하세요");
+            SetStatus(0, r.Message + " · 그림판 파일이 없어 실행할 수 없어요. [업데이트 확인]으로 다시 시도하세요");
             return;
         }
         if (server.Port == 0 && !server.Start())
@@ -566,7 +537,6 @@ class LauncherForm : Form
 
     void ShowLatest()
     {
-        // 최신 번호는 업데이트 결과로 판단: 성공이면 현재가 최신
         lblLatest.Text = "확인 중…";
         Task.Run(() =>
         {
@@ -606,7 +576,7 @@ class LauncherForm : Form
     {
         using (var dlg = new FolderBrowserDialog())
         {
-            dlg.Description = "설치할 위치를 고르세요. 그 안에 XDWorld-Multi 폴더를 만들어요.";
+            dlg.Description = "그림판 파일을 받을 위치를 고르세요. 그 안에 XDWorld-Multi 폴더를 만들어요.";
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
             string dir = dlg.SelectedPath;
             if (!Path.GetFileName(dir.TrimEnd('\\')).Equals("XDWorld-Multi", StringComparison.OrdinalIgnoreCase))
@@ -614,39 +584,8 @@ class LauncherForm : Form
             files = AppFiles.Resolve(dir);
             if (overrideDir == null) AppFiles.SaveDir(files.Dir);
             RefreshInfo();
-            var _ = RunUpdateAsync();   // 새 위치에 설치. 서버는 같은 포트로 새 위치의 파일을 제공
+            var _ = RunUpdateAsync();   // 새 위치에 받기. 서버는 같은 포트로 새 위치의 파일을 제공
         }
-    }
-
-    void CreateShortcut(bool showMessage)
-    {
-        if (testMode) return;
-        try
-        {
-            string exe = Path.Combine(files.Dir, AppFiles.ExeName);
-            if (!File.Exists(exe)) exe = AppFiles.ExePath;
-            string link = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "XDWorld-Multi.lnk");
-            Type t = Type.GetTypeFromProgID("WScript.Shell");
-            object shell = Activator.CreateInstance(t);
-            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { link });
-            Type st = sc.GetType();
-            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { exe });
-            st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Path.GetDirectoryName(exe) });
-            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { exe + ",0" });
-            st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
-            if (showMessage) SetStatus(100, "바탕화면에 바로가기를 만들었어요");
-        }
-        catch (Exception ex)
-        {
-            if (showMessage) SetStatus(0, "바로가기 만들기 실패: " + ex.Message);
-        }
-    }
-
-    void Restart(string exe, string args = "")
-    {
-        server.Stop();
-        try { Process.Start(exe, args); } catch { }
-        Close();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
