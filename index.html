@@ -18,6 +18,11 @@
 	#roombar button { height: 28px; cursor: pointer; }
 	#roombar input { height: 24px; width: 64px; text-transform: uppercase; }
 	#roombar .status { color: #fff; font-size: 13px; margin-left: 4px; }
+	#netlog {
+		position: absolute; left: 10px; top: 112px; z-index: 10; display: none; max-width: 640px;
+		padding: 8px 10px; background: rgba(0, 0, 0, 0.75); color: #ddd; font-size: 12px; line-height: 1.5;
+		white-space: pre-wrap; border-radius: 6px;
+	}
 	#toolbar button { height: 28px; cursor: pointer; border: 2px solid transparent; border-radius: 4px; }
 	#toolbar button.color { width: 28px; }
 	#toolbar button.selected { border-color: #fff; box-shadow: 0 0 0 2px #000; }
@@ -27,6 +32,7 @@
 <div id="map"></div>
 <div id="toolbar"></div>
 <div id="roombar"></div>
+<div id="netlog"></div>
 <script>
 var ENGINE_ROOT = "xdworld/";   // XDWorld 엔진 2.33.1
 var VWORLD_KEY = "eza2eBBqd!Hmd!JQ45QpEpB~#Fb!EQBmeFDP4FEPDzb1dFg21I==";
@@ -252,6 +258,13 @@ function postNet(message) {
 	}
 }
 
+/* 접속 진단 내용을 상태 줄 아래에 여러 줄로 보여 줌. 빈 문자열이면 숨김 */
+function showDiag(text) {
+	var box = document.getElementById("netlog");
+	box.textContent = text || "";
+	box.style.display = text ? "block" : "none";
+}
+
 function setStatus(text) {
 	if (net.status) net.status.textContent = text;
 }
@@ -409,52 +422,109 @@ function onGuest(conn) {
 function joinRoom(code) {
 	code = String(code || "").trim().toUpperCase();
 	if (net.mode || !code || !hasPeer()) return;
-	var stage = 1;   // 1 중개 서버 연결 → 2 방장과 직접 연결 → 3 방장 응답 대기
-	var STAGES = ["", "중개 서버 연결 중", "방장과 연결 중", "방장 응답 기다리는 중"];
-	var HINTS = [
-		"",
-		"중개 서버(0.peerjs.com)에 연결하지 못했어요. 이 네트워크가 막았을 수 있어요",
-		"방을 찾았지만 직접 연결이 안 돼요. 방화벽이나 네트워크 설정이 PC끼리 연결을 막았을 수 있어요",
-		"연결은 됐는데 방장이 응답하지 않아요. 방장 화면이 켜져 있는지 확인하세요"
-	];
-	function progress() { setStatus("방 " + code + " 접속 중… (" + stage + "/3 " + STAGES[stage] + ")"); }
-	progress();
-	var peer = new Peer();
-	var finished = false;
-	var timer = setTimeout(function () {
-		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + "/3 단계: " + STAGES[stage] + ") · " + HINTS[stage]);
-	}, JOIN_TIMEOUT);
+	showDiag("");
 
-	function fail(text) {
-		if (finished) return;
+	/* 접속 진단: 정상이면 1초 안에 붙으므로, 오래 걸리면 느린 게 아니라 막힌 것.
+	   단계별 걸린 시간, 연결 상태(ICE), 모은 후보 종류(host 내 주소 / srflx 바깥 주소 / relay 중계)를 화면에 보여 줌 */
+	var t0 = Date.now();
+	var stage = 1;   // 1 중개 서버 연결 → 2 방장과 직접 연결 → 3 방장 응답 대기
+	var reached = { 1: 0 };   // 각 단계에 도착한 시각(ms)
+	var ice = { state: "-", types: {} };
+	var STAGES = ["", "중개 서버 연결", "방장과 직접 연결", "방장 응답 대기"];
+	var finished = false;
+
+	function sec(ms) { return (ms / 1000).toFixed(1) + "초"; }
+	function goStage(n) {
+		stage = n;
+		reached[n] = Date.now() - t0;
+		progress();
+	}
+	function progress() {
+		setStatus("방 " + code + " 접속 중… (" + stage + "/3 " + STAGES[stage] + ")");
+	}
+
+	function verdict() {
+		var kinds = Object.keys(ice.types);
+		if (stage === 1) return "중개 서버(0.peerjs.com)에 못 붙었어요. 정상은 1초 안이라 느린 게 아니라 막힌 거예요";
+		if (stage === 2) {
+			if (ice.state !== "-" && !ice.types.srflx && !ice.types.relay)
+				return "바깥 주소를 얻지 못했어요(UDP 차단). 막힌 거예요. 중계 서버가 필요해요";
+			if (ice.state === "failed")
+				return "서로 주소는 주고받았지만 PC끼리 연결이 안 됐어요. 방화벽·네트워크가 막은 거예요";
+			return "연결 시도가 진전이 없어요. 정상은 1초 안이라 느린 게 아니라 막힌 거예요";
+		}
+		return "연결은 됐는데 방장이 응답하지 않아요. 방장 화면이 켜져 있는지 확인하세요";
+	}
+
+	function report() {
+		var steps = [];
+		for (var n = 1; n <= stage; n++) {
+			var end = reached[n + 1] !== undefined ? reached[n + 1] : Date.now() - t0;
+			steps.push(n + " " + STAGES[n] + " " + sec(end - reached[n]) + (reached[n + 1] === undefined ? " (여기서 멈춤)" : ""));
+		}
+		var kinds = Object.keys(ice.types);
+		return "단계별 걸린 시간: " + steps.join(" → ") + "\n" +
+			"연결 상태(ICE): " + ice.state + " · 모은 후보: " + (kinds.length ? kinds.join(", ") : "없음") +
+			"\n정상은 1초 안에 연결돼요. 이 시도는 " + sec(Date.now() - t0) + " 걸렸어요.";
+	}
+
+	function cleanup() {
+		if (finished) return false;
 		finished = true;
 		clearTimeout(timer);
 		peer.destroy();
-		setStatus(text);
+		return true;
+	}
+
+	function fail(title, detail) {
+		if (!cleanup()) return;
+		setStatus(title + " · " + stage + "/3 단계(" + STAGES[stage] + ") · " + (detail || verdict()));
+		showDiag(report());
+	}
+
+	progress();
+	var peer = new Peer();
+	var timer = setTimeout(function () { fail("접속 시간 초과 (" + sec(JOIN_TIMEOUT) + ")"); }, JOIN_TIMEOUT);
+
+	function watchIce(pc) {
+		if (!pc) return;
+		ice.state = pc.iceConnectionState;
+		pc.addEventListener("iceconnectionstatechange", function () {
+			ice.state = pc.iceConnectionState;
+			if (ice.state === "failed") fail("연결 실패");   // 시간 초과를 기다리지 않고 바로 알림
+		});
+		pc.addEventListener("icecandidate", function (e) {
+			if (!e.candidate) return;
+			var m = / typ (\w+)/.exec(e.candidate.candidate || "");
+			var type = e.candidate.type || (m && m[1]);
+			if (type) ice.types[type] = true;
+		});
 	}
 
 	peer.on("error", function (e) {
-		fail(e.type === "peer-unavailable" ? "방을 찾을 수 없음: " + code : "접속 실패: " + e.type);
+		if (e.type === "peer-unavailable") fail("방을 찾을 수 없음: " + code, "방 코드가 맞는지, 방장이 방을 열어 두었는지 확인하세요");
+		else fail("접속 실패 (" + e.type + ")");
 	});
 	peer.on("open", function () {
-		stage = 2;
-		progress();
+		goStage(2);
 		var conn = peer.connect(ROOM_PREFIX + code, { reliable: true });
+		watchIce(conn.peerConnection);
 		conn.on("open", function () {
-			stage = 3;
-			progress();
+			goStage(3);
 			conn.send({ type: "hello", version: APP_VERSION });
 		});
 		conn.on("data", function (m) {
 			p2p.lastSeen = Date.now();
 			if (m.type === "badversion") {
-				fail("");
+				cleanup();
+				setStatus("");
 				showVersionMismatch(m.version);
 				return;
 			}
 			if (!finished) {   // 방장이 첫 메시지(그림)를 보냈으면 접속 성공
 				finished = true;
 				clearTimeout(timer);
+				showDiag("");
 				p2p.peer = peer;
 				p2p.conn = conn;
 				p2p.code = code;
@@ -473,6 +543,7 @@ function joinRoom(code) {
 		});
 		conn.on("close", function () {
 			if (net.mode === "guest") leaveRoom("방장과 연결이 끊김");
+			else if (!finished) fail("연결이 닫힘", "방장이 연결을 닫았어요");
 		});
 	});
 }
