@@ -51,7 +51,28 @@
 - 버튼 → `POST /launcher/update` → 실행기가 최신 받기 → 자동 새로고침
 - 둘 중 하나가 `dev`(실행기 없이 연 화면)이면 비교하지 않음
 
-### 실행기 (설치 필요 없음: Windows 기본 PowerShell 만 사용)
+### 실행기 exe (기본 배포)
+- 배포: 상대에게 `XDWorld-Multi.exe` 하나만 보내면 됨. 설치 필요 없음 (.NET Framework 4.x 는 Windows 10/11 기본)
+  - 받는 주소: `https://github.com/picasoda/XDWorld-Multi/raw/main/XDWorld-Multi.exe`
+- 소스: [launcher/Launcher.cs](../launcher/Launcher.cs), 빌드: [launcher/build.ps1](../launcher/build.ps1) (Windows 기본 `csc.exe`, C# 5 문법만), 아이콘: [launcher/make_icon.ps1](../launcher/make_icon.ps1) → `app.ico`
+- 창 구성: 설치 위치(변경·폴더 열기), 현재/최신 버전, 업데이트 확인, 진행 표시, 그림판(방 만들기 / 코드 입력·입장 / 혼자 열기), 바탕화면 바로가기
+- 동작
+  1. 설치 위치: 기본 `%LOCALAPPDATA%\XDWorld-Multi`. 바꾸면 레지스트리 `HKCU\Software\XDWorld-Multi\InstallDir` 에 저장
+     - exe 옆에 `.git` 이 있으면 그 폴더(개발 폴더, 덮어쓰지 않음), `.version` 이 있으면 그 폴더(설치된 exe)
+  2. GitHub API 로 최신 커밋 확인 → 다르면 zip 을 받아(진행률 표시) 덮어쓰고 `.version` 갱신
+  3. 다운로드 폴더 등에서 처음 실행했으면: 설치 폴더의 exe 로 넘겨주고 바탕화면 바로가기를 자동으로 만듦
+  4. 실행 중인 exe 가 새 버전으로 바뀌면 `.old` 로 비켜 두고 새 exe 로 다시 시작 (다음 실행 때 `.old` 삭제)
+  5. `http://localhost:8765~8769` 파일 서버 시작 → 그림판 버튼 사용 가능
+- 그림판 버튼 → 브라우저 주소: `방 만들기` = `?host=1`, `입장` = `?join=코드`, `혼자 열기` = 주소만. 페이지는 버전을 받은 뒤 자동으로 방 만들기/입장
+- 창을 닫으면 서버가 꺼져 그림판도 멈춤 (최소화는 괜찮음)
+- 시험 옵션: `--test` (창 숨김, 넘겨주기·바로가기 안 함), `--dir 경로` (설치 위치 지정, 저장 안 함)
+- 시험 (2026-12-15): 빈 폴더에 `--test` 로 1회 → 3초 만에 GitHub 에서 설치, 페이지·엔진·버전 응답 정상, exe·`.version`·폴더 밖 경로 404, 업데이트 재요청 "이미 최신 버전"
+  - 아직 확인 못 함: 넘겨주기·바로가기·exe 자기 교체 (GitHub 에 exe 가 올라간 뒤 실제 실행으로 확인)
+- 서명 안 된 exe 라 처음 실행 때 Windows 보호 창이 뜰 수 있음 → `추가 정보` → `실행`
+- 서버(내 PC)를 따로 켜 둘 필요 없음: 방 코드 연결은 PeerJS 공용 중개 서버 + P2P. 방장의 그림판 창(과 실행기)만 열려 있으면 됨
+
+### 실행기 bat (예비: exe 가 회사 정책 등으로 막힐 때)
+- Windows 기본 PowerShell 만 사용, 설치 필요 없음
 - 배포: 상대에게 `start.bat` 파일 하나만 보내면 됨
 - `start.bat` 더블클릭
   1. 옆에 프로그램 파일이 없으면(바탕화면 등) `XDWorld-Multi` 폴더를 만들어 그 안에 설치

@@ -18,7 +18,9 @@ XDWorld-main(예제 모음)에서 그림판만 분리함 (2026-12-15). 친구에
 - 배포 받는 사람에게 설치 조건(Python, Git, 계정, 명령어 입력 등)을 늘리지 않는다. `start.bat` 더블클릭만으로 설치·업데이트·실행이 되어야 한다.
 
 ## 구조
-- `start.bat` : 실행기 (더블클릭). 이 파일 하나만 보내면 설치까지 됨. `launcher.ps1` 을 받아 실행
+- `XDWorld-Multi.exe` : 실행기 (기본 배포). 이 파일 하나만 보내면 설치·업데이트·방 코드 입력까지 됨. 빌드 결과물이라 커밋함
+- `launcher/` : exe 소스 `Launcher.cs`, 빌드 `build.ps1`, 아이콘 `make_icon.ps1`·`app.ico`. `Launcher.cs` 를 고치면 `build.ps1` 로 다시 빌드해 exe 도 함께 커밋
+- `start.bat` : 예비 실행기 (exe 가 막힐 때). 이 파일 하나만 보내면 설치까지 됨. `launcher.ps1` 을 받아 실행
 - `launcher.ps1` : GitHub 최신 커밋 확인 → 바뀌었으면 zip 으로 받아 덮어쓰기 → 내 PC 파일 서버 → 브라우저. `/launcher/info`, `/launcher/update` 제공. Python·Git 필요 없음 (UTF-8 BOM 으로 저장)
 - `index.html` : 그림판 페이지 (방 만들기·입장, 버전 확인)
 - `server.py` : 파일 제공 + 서버 방식 멀티플레이(P2P 가 막힌 망용), `--share` 인터넷 링크
@@ -29,6 +31,6 @@ XDWorld-main(예제 모음)에서 그림판만 분리함 (2026-12-15). 친구에
 - [docs/pixel-paint.md](docs/pixel-paint.md) : 그림판 구현, 방 코드 멀티플레이(P2P), 버전 확인·업데이트, 실행기, 서버 방식(`--share`, `?server=`), 회사망 점검 결과
 
 ## 다음 할 일
-1. 실행기 변경 push 후 상대에게 `start.bat` 전달
+1. push 후 상대에게 `XDWorld-Multi.exe` 전달, 넘겨주기·바로가기·자기 교체 동작 확인
 2. 두 PC 방 코드 접속 시험 (방장 탭 + 참가 탭 10초 안에 연결되면 성공, 와이파이 PC 1회)
 3. 시험이 실패하면 중계 서버(TURN) 또는 서버 방식(`--share`) 유지 여부 결정

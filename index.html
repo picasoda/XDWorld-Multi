@@ -448,13 +448,24 @@ function showVersionMismatch(hostVersion) {
 }
 
 /* 실행기(launcher.py)로 열었을 때만 있음. 없으면 APP_VERSION 은 dev */
-function loadVersion() {
+function loadVersion(done) {
 	fetch("/launcher/info").then(function (r) { return r.ok ? r.json() : null; }).then(function (info) {
 		if (info && info.version) {
 			APP_VERSION = info.version;
 			if (roomUi.version) roomUi.version.textContent = "v " + APP_VERSION;
 		}
-	}).catch(function () {});
+	}).catch(function () {}).then(function () { if (done) done(); });
+}
+
+/* 실행기의 [방 만들기] → ?host=1, [입장] → ?join=코드. 버전을 알고 난 뒤에 실행 */
+function autoRoom() {
+	var params = new URLSearchParams(location.search);
+	if (params.get("host") === "1") {
+		hostRoom();
+	} else if (params.get("join")) {
+		roomUi.input.value = params.get("join").toUpperCase();
+		joinRoom(roomUi.input.value);
+	}
 }
 
 function runUpdate() {
@@ -644,7 +655,7 @@ function createRoomBar() {
 	roomUi.version.style.opacity = "0.6";
 	bar.appendChild(roomUi.version);
 
-	loadVersion();
+	loadVersion(autoRoom);
 }
 </script>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
