@@ -372,6 +372,7 @@ class LauncherForm : Form
     readonly FileServer server = new FileServer();
     readonly bool testMode;          // --test: 창을 숨기고 바로가기·넘겨주기 안 함 (자동 시험용)
     readonly string overrideDir;     // --dir 경로: 설치 위치 지정 (시험용, 저장 안 함)
+    readonly string removeOriginal;  // --remove-original 경로: 설치를 마친 뒤 처음 받은 exe 지우기
     bool busy;
 
     TextBox txtDir, txtCode;
@@ -386,6 +387,7 @@ class LauncherForm : Form
         {
             if (args[i] == "--test") testMode = true;
             if (args[i] == "--dir" && i + 1 < args.Length) overrideDir = args[++i];
+            if (args[i] == "--remove-original" && i + 1 < args.Length) removeOriginal = args[++i];
         }
         files = AppFiles.Resolve(overrideDir);
         server.Files = delegate { return files; };
@@ -483,7 +485,32 @@ class LauncherForm : Form
     {
         base.OnShown(e);
         files.CleanupOld();
+        bool removed = await Task.Run(() => RemoveOriginal());
         await RunUpdateAsync();
+        if (removed) lblStatus.Text += " · 처음 받은 실행기는 지웠어요 (바탕화면 바로가기로 실행)";
+    }
+
+    /* 다운로드·바탕화면 등에서 처음 실행한 exe 를 지움. 그 exe 가 끝날 때까지 잠깐 기다림.
+       이 실행기(XDWorld-Multi)인 것이 확실할 때만 지움 */
+    bool RemoveOriginal()
+    {
+        if (string.IsNullOrEmpty(removeOriginal)) return false;
+        string path;
+        try { path = Path.GetFullPath(removeOriginal); } catch { return false; }
+        if (string.Equals(path, AppFiles.ExePath, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Path.GetFileName(path).Equals(AppFiles.ExeName, StringComparison.OrdinalIgnoreCase)) return false;
+        for (int i = 0; i < 40; i++)
+        {
+            try
+            {
+                if (!File.Exists(path)) return i > 0;
+                if (FileVersionInfo.GetVersionInfo(path).ProductName != "XDWorld-Multi") return false;
+                File.Delete(path);
+                return true;
+            }
+            catch { Thread.Sleep(250); }   // 아직 실행 중이면 지울 수 없음 → 최대 10초 대기
+        }
+        return false;
     }
 
     /* 업데이트 → (필요하면 실행기 넘겨주기) → 서버 켜기 → 방 기능 열기 */
@@ -508,13 +535,16 @@ class LauncherForm : Form
         // 내려받은 exe(다운로드 폴더 등)로 처음 설치한 경우: 설치 폴더의 실행기로 넘겨주고 바탕화면 바로가기
         string installedExe = Path.Combine(files.Dir, AppFiles.ExeName);
         bool runningOutside = !string.Equals(Path.GetDirectoryName(AppFiles.ExePath), files.Dir, StringComparison.OrdinalIgnoreCase);
-        if (r.Ok && runningOutside && !files.Dev && !testMode && File.Exists(installedExe))
+        if (r.Ok && runningOutside && !files.Dev && File.Exists(installedExe))
         {
-            AppFiles.SaveDir(files.Dir);
+            if (overrideDir == null) AppFiles.SaveDir(files.Dir);
             CreateShortcut(false);
             SetStatus(100, "설치 완료. 설치 폴더의 실행기로 다시 시작합니다…");
             await Task.Delay(800);
-            Restart(installedExe);
+            string args = "--remove-original \"" + AppFiles.ExePath + "\"";
+            if (testMode) args += " --test";
+            if (overrideDir != null) args += " --dir \"" + files.Dir + "\"";
+            Restart(installedExe, args);
             return;
         }
 
@@ -612,10 +642,10 @@ class LauncherForm : Form
         }
     }
 
-    void Restart(string exe)
+    void Restart(string exe, string args = "")
     {
         server.Stop();
-        try { Process.Start(exe); } catch { }
+        try { Process.Start(exe, args); } catch { }
         Close();
     }
 
