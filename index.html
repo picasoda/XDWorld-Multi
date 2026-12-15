@@ -219,7 +219,9 @@ var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 10000;                              // 방 접속 제한 시간(ms)
 var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호. 서로 다르면 접속 거부
-var p2p = { peer: null, conns: [], conn: null, code: "" };
+var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
+var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
+var p2p = { peer: null, conns: [], conn: null, code: "", timer: null, lastSeen: 0 };
 var roomUi = {};
 
 function queueSend(i, color) {
@@ -338,6 +340,7 @@ function hostRoom(attempt) {
 		p2p.conns = [];
 		net.mode = "host";
 		net.online = true;
+		p2p.timer = setInterval(hostBeat, HEARTBEAT);
 		updateRoomUi();
 		broadcastCount();
 	});
@@ -355,10 +358,34 @@ function hostRoom(attempt) {
 	});
 }
 
+/* 3초마다 신호를 보내고, 10초 동안 아무 소식 없는 참가자는 나간 것으로 처리 (창을 갑자기 끈 경우 대비) */
+function hostBeat() {
+	relay({ type: "ping" });
+	var now = Date.now();
+	p2p.conns.slice().forEach(function (c) {
+		if (now - c.lastSeen > DEAD_AFTER) dropGuest(c);
+	});
+}
+
+function dropGuest(conn) {
+	var k = p2p.conns.indexOf(conn);
+	if (k < 0) return;
+	p2p.conns.splice(k, 1);
+	try { conn.close(); } catch (e) {}
+	broadcastCount();
+}
+
 function onGuest(conn) {
 	var ready = false;
+	conn.lastSeen = Date.now();
 	conn.on("data", function (m) {
+		conn.lastSeen = Date.now();
 		if (ready) {
+			if (m && m.type === "ping") return;
+			if (m && m.type === "bye") {   // 참가자가 [나가기]나 창 닫기로 나감
+				dropGuest(conn);
+				return;
+			}
 			hostHandle(m, conn);
 			return;
 		}
@@ -375,13 +402,7 @@ function onGuest(conn) {
 		conn.send({ type: "snapshot", cells: snapshot });
 		broadcastCount();
 	});
-	conn.on("close", function () {
-		var k = p2p.conns.indexOf(conn);
-		if (k >= 0) {
-			p2p.conns.splice(k, 1);
-			broadcastCount();
-		}
-	});
+	conn.on("close", function () { dropGuest(conn); });
 }
 
 /* ---------- 참가자 ---------- */
@@ -408,6 +429,7 @@ function joinRoom(code) {
 		var conn = peer.connect(ROOM_PREFIX + code, { reliable: true });
 		conn.on("open", function () { conn.send({ type: "hello", version: APP_VERSION }); });
 		conn.on("data", function (m) {
+			p2p.lastSeen = Date.now();
 			if (m.type === "badversion") {
 				fail("");
 				showVersionMismatch(m.version);
@@ -419,23 +441,62 @@ function joinRoom(code) {
 				p2p.peer = peer;
 				p2p.conn = conn;
 				p2p.code = code;
+				p2p.lastSeen = Date.now();
 				net.mode = "guest";
 				net.online = true;
+				p2p.timer = setInterval(guestBeat, HEARTBEAT);
 				updateRoomUi();
+			}
+			if (m.type === "ping") return;
+			if (m.type === "closed") {
+				leaveRoom("방장이 방을 닫았어요");
+				return;
 			}
 			onNetMessage(m);
 		});
 		conn.on("close", function () {
-			if (net.mode === "guest") {
-				net.mode = "";
-				net.online = false;
-				p2p.peer.destroy();
-				updateRoomUi();
-				setStatus("방장과 연결이 끊김");
-			}
+			if (net.mode === "guest") leaveRoom("방장과 연결이 끊김");
 		});
 	});
 }
+
+/* 3초마다 신호를 보내고, 10초 동안 방장 소식이 없으면 방장이 나간 것으로 봄 */
+function guestBeat() {
+	if (p2p.conn && p2p.conn.open) p2p.conn.send({ type: "ping" });
+	if (Date.now() - p2p.lastSeen > DEAD_AFTER) leaveRoom("방장과 연결이 끊김");
+}
+
+/* ---------- 방 나가기 ---------- */
+/* [나가기] 버튼, 창 닫기, 연결 끊김에서 공통으로 사용. 방장이 나가면 방이 닫히고 참가자에게 알림 */
+function leaveRoom(text) {
+	if (p2p.timer) {
+		clearInterval(p2p.timer);
+		p2p.timer = null;
+	}
+	if (net.mode === "host") relay({ type: "closed" });
+	if (net.mode === "guest" && p2p.conn && p2p.conn.open) {
+		try { p2p.conn.send({ type: "bye" }); } catch (e) {}
+	}
+	try { if (p2p.conn) p2p.conn.close(); } catch (e) {}
+	p2p.conns.forEach(function (c) { try { c.close(); } catch (e) {} });
+	try { if (p2p.peer) p2p.peer.destroy(); } catch (e) {}
+	p2p.peer = null;
+	p2p.conn = null;
+	p2p.conns = [];
+	p2p.code = "";
+	net.mode = "";
+	net.online = false;
+	net.pending = {};
+	updateRoomUi();
+	setStatus(text || "방에서 나왔어요 · 방 만들기 또는 방 코드 입력");
+}
+
+/* 창을 닫거나 새로고침하면 바로 방에서 나감 (갑자기 꺼져도 위의 10초 신호 확인으로 정리됨) */
+function leaveOnExit() {
+	if (net.mode === "host" || net.mode === "guest") leaveRoom();
+}
+window.addEventListener("pagehide", leaveOnExit);
+window.addEventListener("beforeunload", leaveOnExit);
 
 /* ---------- 버전 확인·업데이트 ---------- */
 function versionMismatch(other) {
@@ -483,6 +544,7 @@ function runUpdate() {
 function updateRoomUi() {
 	var busy = !!net.mode;
 	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
+	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest") ? "" : "none";
 	if (roomUi.update && busy) roomUi.update.style.display = "none";
 }
 
@@ -638,6 +700,12 @@ function createRoomBar() {
 	roomUi.join.textContent = "입장";
 	roomUi.join.onclick = function () { joinRoom(roomUi.input.value); };
 	bar.appendChild(roomUi.join);
+
+	roomUi.leave = document.createElement("button");
+	roomUi.leave.textContent = "나가기";
+	roomUi.leave.style.display = "none";
+	roomUi.leave.onclick = function () { leaveRoom(); };
+	bar.appendChild(roomUi.leave);
 
 	net.status = document.createElement("span");
 	net.status.className = "status";
