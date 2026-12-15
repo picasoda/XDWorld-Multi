@@ -1,0 +1,654 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>XDWorld 픽셀 그림판</title>
+<style>
+	#map { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+	#toolbar {
+		position: absolute; left: 10px; top: 10px; z-index: 10;
+		display: flex; gap: 6px; align-items: center;
+		padding: 8px; background: rgba(0, 0, 0, 0.7); border-radius: 6px;
+	}
+	#roombar {
+		position: absolute; left: 10px; top: 62px; z-index: 10;
+		display: flex; gap: 6px; align-items: center;
+		padding: 8px; background: rgba(0, 0, 0, 0.7); border-radius: 6px;
+	}
+	#roombar button { height: 28px; cursor: pointer; }
+	#roombar input { height: 24px; width: 64px; text-transform: uppercase; }
+	#roombar .status { color: #fff; font-size: 13px; margin-left: 4px; }
+	#toolbar button { height: 28px; cursor: pointer; border: 2px solid transparent; border-radius: 4px; }
+	#toolbar button.color { width: 28px; }
+	#toolbar button.selected { border-color: #fff; box-shadow: 0 0 0 2px #000; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="toolbar"></div>
+<div id="roombar"></div>
+<script>
+var ENGINE_ROOT = "xdworld/";   // XDWorld 엔진 2.33.1
+var VWORLD_KEY = "eza2eBBqd!Hmd!JQ45QpEpB~#Fb!EQBmeFDP4FEPDzb1dFg21I==";
+
+var GRID = 64;                                   // 가로·세로 칸 수
+var CELL_METERS = 5;                             // 한 칸의 크기(m)
+var CENTER = { lon: 126.9226, lat: 37.5255 };    // 여의도공원 (평지)
+var COLORS = ["#000000", "#ffffff", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa"];
+
+// 한 칸의 크기를 경위도로 환산
+var CELL_LAT = CELL_METERS / 111320;
+var CELL_LON = CELL_METERS / (111320 * Math.cos(CENTER.lat * Math.PI / 180));
+var WEST = CENTER.lon - CELL_LON * GRID / 2;
+var NORTH = CENTER.lat + CELL_LAT * GRID / 2;
+
+var TEX = 1024;                                  // 지면에 붙일 이미지 크기(px)
+var TILE = TEX / GRID;                           // 한 칸의 이미지 크기(px)
+var LINE = 3;                                    // 격자선 굵기(px)
+
+var cells = new Array(GRID * GRID).fill(null);   // 칸 번호(y * GRID + x) → 색
+var currentColor = COLORS[2]; // null 이면 지우개
+var fillMode = false;        // true 면 클릭한 영역을 한 번에 채움
+var paintMode = true;        // false 면 좌클릭이 원래대로 지도 이동
+var painting = false;
+var lastCell = null;
+
+var board, boardCtx;         // 격자와 칠한 색을 그리는 캔버스
+var upload, uploadCtx;       // 엔진에 넘길 때 방향을 맞추는 캔버스
+var plane, texturePointer;
+var redrawRequested = false;
+
+/* 멀티플레이 상태. mode: "" 혼자 / host 방장 / guest 참가자 / server 파이썬 서버 */
+var net = { online: false, mode: "", pending: {}, timer: null, status: null };
+/* ?server=주소 로 열면 그 파이썬 서버와 주고받음 (값이 . 이면 이 페이지를 연 서버) */
+var SERVER_PARAM = new URLSearchParams(location.search).get("server");
+var USE_SERVER = SERVER_PARAM !== null;
+var NET_SERVER = (SERVER_PARAM && SERVER_PARAM !== ".") ? SERVER_PARAM.replace(/\/+$/, "") : "";
+
+var Module = {
+	locateFile: function (s) {
+		return ENGINE_ROOT + "engine/" + s;
+	},
+	postRun: function () {
+		Module.initialize({
+			container: document.getElementById("map"),
+			terrain: {
+				dem: { url: "https://xdworld.vworld.kr", name: "dem", servername: "XDServer3d", encoding: true },
+				image: { url: "https://xdworld.vworld.kr", name: "tile", servername: "XDServer3d" }
+			},
+			worker: { use: true, path: ENGINE_ROOT + "worker/XDWorldWorker.js", count: 5 },
+			defaultKey: VWORLD_KEY
+		});
+
+		var camera = Module.getViewCamera();
+		camera.setLocation(new Module.JSVector3D(CENTER.lon, CENTER.lat, 700));
+		camera.setTilt(90);   // 위에서 수직으로 내려다보기
+
+		createBoard();
+		createToolbar();
+		bindMouse();
+		connectNet();
+		Module.XDRenderData();
+	}
+};
+
+window.onresize = function () {
+	if (typeof Module.Resize === "function") {
+		Module.Resize(window.innerWidth, window.innerHeight);
+		Module.XDRenderData();
+	}
+};
+
+function createCanvas() {
+	var canvas = document.createElement("canvas");
+	canvas.width = canvas.height = TEX;
+	return canvas;
+}
+
+/* 그림판 전체를 이미지 1장으로 만들어 지면에 붙이기 */
+function createBoard() {
+	board = createCanvas();
+	boardCtx = board.getContext("2d");
+	upload = createCanvas();
+	uploadCtx = upload.getContext("2d", { willReadFrequently: true });
+	drawBoard();
+
+	var east = WEST + CELL_LON * GRID;
+	var south = NORTH - CELL_LAT * GRID;
+	var vertices = new Module.JSVec3Array();
+	[[WEST, NORTH], [WEST, south], [east, south], [east, NORTH]].forEach(function (c) {
+		vertices.push(new Module.JSVector3D(c[0], c[1], 30));
+	});
+	var parts = new Module.Collection();
+	parts.add(4);
+	var uv = new Module.JSVec2Array();
+	[[0, 0], [0, 1], [1, 1], [1, 0]].forEach(function (c) {
+		uv.push(new Module.JSVector2D(c[0], c[1]));
+	});
+
+	plane = Module.createPolygon("board");
+	plane.setTexturePlaneWithPixelData(vertices, parts, uv,
+		new Uint8Array(boardCtx.getImageData(0, 0, TEX, TEX).data.buffer),
+		new Module.JSSize2D(TEX, TEX), true);   // true: 지형 표면에 그리기
+	new Module.JSLayerList(true).createLayer("PIXEL_BOARD", Module.ELT_PLANE).addObject(plane, 0);
+
+	texturePointer = Module._malloc(TEX * TEX * 4);
+}
+
+function drawBoard() {
+	boardCtx.clearRect(0, 0, TEX, TEX);
+	cells.forEach(function (color, i) {
+		if (!color) return;
+		boardCtx.fillStyle = color;
+		boardCtx.fillRect((i % GRID) * TILE, Math.floor(i / GRID) * TILE, TILE, TILE);
+	});
+
+	boardCtx.fillStyle = "rgba(255, 255, 255, 0.7)";
+	for (var i = 0; i <= GRID; i++) {
+		var p = Math.min(i * TILE, TEX - LINE);
+		boardCtx.fillRect(p, 0, LINE, TEX);
+		boardCtx.fillRect(0, p, TEX, LINE);
+	}
+}
+
+/* 바뀐 그림을 지면에 반영. setTextureByte 는 대각선으로 뒤집혀 보이므로 미리 뒤집어서 넘김 */
+function updateTexture() {
+	redrawRequested = false;
+	drawBoard();
+
+	uploadCtx.setTransform(1, 0, 0, 1, 0, 0);
+	uploadCtx.clearRect(0, 0, TEX, TEX);
+	uploadCtx.setTransform(0, -1, -1, 0, TEX, TEX);
+	uploadCtx.drawImage(board, 0, 0);
+
+	Module.HEAPU8.set(uploadCtx.getImageData(0, 0, TEX, TEX).data, texturePointer);
+	plane.setTextureByte(texturePointer, TEX * TEX * 4, TEX, TEX, 0);
+	Module.XDRenderData();
+}
+
+/* 여러 칸이 한꺼번에 바뀌어도 화면 갱신은 한 프레임에 한 번만 */
+function requestRedraw() {
+	if (redrawRequested) return;
+	redrawRequested = true;
+	requestAnimationFrame(updateTexture);
+}
+
+/* 한 칸 칠하기 (지우개면 지우기) */
+function paintCell(x, y) {
+	var i = y * GRID + x;
+	if (cells[i] === currentColor) return;
+	cells[i] = currentColor;
+	queueSend(i, currentColor);
+	requestRedraw();
+}
+
+/* 색 채우기: 클릭한 칸과 상하좌우로 이어진 같은 색 칸을 모두 바꿈 */
+function fillArea(x, y) {
+	var target = cells[y * GRID + x];
+	if (target === currentColor) return;
+
+	var stack = [[x, y]];
+	while (stack.length) {
+		var c = stack.pop();
+		if (c[0] < 0 || c[0] >= GRID || c[1] < 0 || c[1] >= GRID) continue;
+		var i = c[1] * GRID + c[0];
+		if (cells[i] !== target) continue;
+		cells[i] = currentColor;
+		queueSend(i, currentColor);
+		stack.push([c[0] + 1, c[1]], [c[0] - 1, c[1]], [c[0], c[1] + 1], [c[0], c[1] - 1]);
+	}
+	requestRedraw();
+}
+
+function clearAll() {
+	cells.fill(null);
+	if (net.online) {
+		net.pending = {};
+		postNet({ type: "clear" });
+	}
+	requestRedraw();
+}
+
+/* ---------- 멀티플레이 ----------
+   칠하면 내 화면에 바로 반영하고 0.05초마다 모아서 보냄. 방식은 3가지
+   - 방장(host)  : 방 코드로 방을 만들고 그림을 가짐. 참가자의 변경을 받아 모두에게 다시 보냄 (WebRTC P2P, 서버 없음)
+   - 참가자(guest): 방 코드로 방장에 접속
+   - 서버(server): ?server= 주소의 파이썬 서버 사용 (P2P 가 막힌 환경용)
+   방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 칸을 동시에 칠해도 모두 같은 결과 */
+var ROOM_PREFIX = "xdmulti-";
+var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
+var JOIN_TIMEOUT = 10000;                              // 방 접속 제한 시간(ms)
+var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호. 서로 다르면 접속 거부
+var p2p = { peer: null, conns: [], conn: null, code: "" };
+var roomUi = {};
+
+function queueSend(i, color) {
+	if (!net.online) return;
+	net.pending[i] = color;
+	// 원격 서버(무료 터널)는 요청 수가 많으면 느려지므로 더 크게 묶어서 보냄
+	if (!net.timer) net.timer = setTimeout(flushNet, (net.mode === "server" && NET_SERVER) ? 200 : 50);
+}
+
+function flushNet() {
+	net.timer = null;
+	var list = Object.keys(net.pending).map(function (i) { return [Number(i), net.pending[i]]; });
+	net.pending = {};
+	if (list.length) postNet({ type: "cells", cells: list });
+}
+
+function postNet(message) {
+	if (net.mode === "host") {
+		hostHandle(message, null);
+	} else if (net.mode === "guest") {
+		if (p2p.conn && p2p.conn.open) p2p.conn.send(message);
+	} else if (net.mode === "server") {
+		fetch(NET_SERVER + "/paint/send", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify(message)
+		}).catch(function () {});
+	}
+}
+
+function setStatus(text) {
+	if (net.status) net.status.textContent = text;
+}
+
+function roomLabel() {
+	if (net.mode === "host") return "방 코드 " + p2p.code + " · ";
+	if (net.mode === "guest") return "방 " + p2p.code + " · ";
+	return "";
+}
+
+/* 방장·서버가 보낸 메시지를 내 화면에 반영 */
+function onNetMessage(m) {
+	if (m.type === "snapshot") {
+		cells.fill(null);
+		Object.keys(m.cells).forEach(function (i) { cells[i] = m.cells[i]; });
+		// 아직 안 보낸 내 변경은 다시 덮어씀
+		Object.keys(net.pending).forEach(function (i) { cells[i] = net.pending[i]; });
+	} else if (m.type === "cells") {
+		m.cells.forEach(function (c) {
+			if (!(c[0] in net.pending)) cells[c[0]] = c[1];
+		});
+	} else if (m.type === "clear") {
+		cells.fill(null);
+	} else if (m.type === "count") {
+		setStatus(roomLabel() + "접속 " + m.count + "명" + (net.mode === "server" ? " (서버)" : ""));
+		return;
+	}
+	requestRedraw();
+}
+
+/* ---------- 방장 ---------- */
+function relay(message) {
+	p2p.conns.forEach(function (c) { if (c.open) c.send(message); });
+}
+
+function broadcastCount() {
+	var m = { type: "count", count: p2p.conns.length + 1 };
+	relay(m);
+	onNetMessage(m);
+}
+
+/* 참가자(또는 내) 변경을 받아 그림에 반영하고 모두에게 다시 보냄. 받은 값은 검사함 */
+function hostHandle(m, from) {
+	if (!m) return;
+	if (m.type === "cells" && Array.isArray(m.cells)) {
+		var changed = [];
+		m.cells.slice(0, GRID * GRID).forEach(function (c) {
+			var i = Number(c && c[0]);
+			if (!(i >= 0 && i < GRID * GRID)) return;
+			var color = c[1] ? String(c[1]).slice(0, 9) : null;
+			cells[i] = color;
+			changed.push([i, color]);
+		});
+		if (!changed.length) return;
+		relay({ type: "cells", cells: changed });
+		if (from) requestRedraw();
+	} else if (m.type === "clear") {
+		cells.fill(null);
+		relay({ type: "clear" });
+		requestRedraw();
+	}
+}
+
+function makeCode() {
+	var code = "";
+	for (var i = 0; i < 5; i++) code += ROOM_CHARS.charAt(Math.floor(Math.random() * ROOM_CHARS.length));
+	return code;
+}
+
+function hasPeer() {
+	if (typeof Peer !== "undefined") return true;
+	setStatus("PeerJS 를 불러오지 못함 (인터넷 연결 확인)");
+	return false;
+}
+
+function hostRoom(attempt) {
+	if (net.mode || !hasPeer()) return;
+	attempt = attempt || 0;
+	var code = makeCode();
+	var peer = new Peer(ROOM_PREFIX + code);
+	setStatus("방 만드는 중…");
+
+	peer.on("open", function () {
+		p2p.peer = peer;
+		p2p.code = code;
+		p2p.conns = [];
+		net.mode = "host";
+		net.online = true;
+		updateRoomUi();
+		broadcastCount();
+	});
+	peer.on("connection", onGuest);
+	peer.on("disconnected", function () {
+		if (net.mode === "host") peer.reconnect();   // 중개 서버와만 끊긴 것. 이미 접속한 사람은 그대로
+	});
+	peer.on("error", function (e) {
+		if (e.type === "unavailable-id" && attempt < 3) {   // 코드가 겹치면 새 코드로 다시
+			peer.destroy();
+			hostRoom(attempt + 1);
+		} else if (!net.mode) {
+			setStatus("방 만들기 실패: " + e.type);
+		}
+	});
+}
+
+function onGuest(conn) {
+	var ready = false;
+	conn.on("data", function (m) {
+		if (ready) {
+			hostHandle(m, conn);
+			return;
+		}
+		if (!m || m.type !== "hello") return;
+		if (versionMismatch(m.version)) {
+			conn.send({ type: "badversion", version: APP_VERSION });
+			setTimeout(function () { conn.close(); }, 500);
+			return;
+		}
+		ready = true;
+		p2p.conns.push(conn);
+		var snapshot = {};
+		cells.forEach(function (c, i) { if (c) snapshot[i] = c; });
+		conn.send({ type: "snapshot", cells: snapshot });
+		broadcastCount();
+	});
+	conn.on("close", function () {
+		var k = p2p.conns.indexOf(conn);
+		if (k >= 0) {
+			p2p.conns.splice(k, 1);
+			broadcastCount();
+		}
+	});
+}
+
+/* ---------- 참가자 ---------- */
+function joinRoom(code) {
+	code = String(code || "").trim().toUpperCase();
+	if (net.mode || !code || !hasPeer()) return;
+	setStatus("방 " + code + " 접속 중…");
+	var peer = new Peer();
+	var finished = false;
+	var timer = setTimeout(function () { fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초). 방 코드와 방장 상태를 확인하세요"); }, JOIN_TIMEOUT);
+
+	function fail(text) {
+		if (finished) return;
+		finished = true;
+		clearTimeout(timer);
+		peer.destroy();
+		setStatus(text);
+	}
+
+	peer.on("error", function (e) {
+		fail(e.type === "peer-unavailable" ? "방을 찾을 수 없음: " + code : "접속 실패: " + e.type);
+	});
+	peer.on("open", function () {
+		var conn = peer.connect(ROOM_PREFIX + code, { reliable: true });
+		conn.on("open", function () { conn.send({ type: "hello", version: APP_VERSION }); });
+		conn.on("data", function (m) {
+			if (m.type === "badversion") {
+				fail("");
+				showVersionMismatch(m.version);
+				return;
+			}
+			if (!finished) {   // 방장이 첫 메시지(그림)를 보냈으면 접속 성공
+				finished = true;
+				clearTimeout(timer);
+				p2p.peer = peer;
+				p2p.conn = conn;
+				p2p.code = code;
+				net.mode = "guest";
+				net.online = true;
+				updateRoomUi();
+			}
+			onNetMessage(m);
+		});
+		conn.on("close", function () {
+			if (net.mode === "guest") {
+				net.mode = "";
+				net.online = false;
+				p2p.peer.destroy();
+				updateRoomUi();
+				setStatus("방장과 연결이 끊김");
+			}
+		});
+	});
+}
+
+/* ---------- 버전 확인·업데이트 ---------- */
+function versionMismatch(other) {
+	return APP_VERSION !== "dev" && other !== "dev" && other !== APP_VERSION;
+}
+
+function showVersionMismatch(hostVersion) {
+	setStatus("버전이 달라 접속 못 함 (내 " + APP_VERSION + " / 방장 " + hostVersion + ")");
+	if (roomUi.update) roomUi.update.style.display = APP_VERSION === "dev" ? "none" : "";
+}
+
+/* 실행기(launcher.py)로 열었을 때만 있음. 없으면 APP_VERSION 은 dev */
+function loadVersion() {
+	fetch("/launcher/info").then(function (r) { return r.ok ? r.json() : null; }).then(function (info) {
+		if (info && info.version) {
+			APP_VERSION = info.version;
+			if (roomUi.version) roomUi.version.textContent = "v " + APP_VERSION;
+		}
+	}).catch(function () {});
+}
+
+function runUpdate() {
+	setStatus("업데이트 받는 중…");
+	fetch("/launcher/update", { method: "POST" }).then(function (r) { return r.json(); }).then(function (r) {
+		if (r.ok) {
+			setStatus("업데이트 완료, 새로고침…");
+			setTimeout(function () { location.reload(); }, 800);
+		} else {
+			setStatus("업데이트 실패: " + r.message);
+		}
+	}).catch(function () { setStatus("업데이트 실패 (실행기로 연 화면이 아님)"); });
+}
+
+function updateRoomUi() {
+	var busy = !!net.mode;
+	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
+	if (roomUi.update && busy) roomUi.update.style.display = "none";
+}
+
+/* 주소에 ?server= 가 있을 때만 파이썬 서버에 접속. 값이 . 이면 이 페이지를 연 서버 */
+function connectNet() {
+	if (!USE_SERVER) {
+		setStatus("혼자 그리기 · 방 만들기 또는 방 코드 입력");
+		return;
+	}
+	if (typeof EventSource === "undefined" || (location.protocol === "file:" && !NET_SERVER)) return;
+	var opened = false;
+	var source = new EventSource(NET_SERVER + "/paint/events");
+
+	source.onopen = function () {
+		opened = true;
+		net.mode = "server";
+		net.online = true;
+		updateRoomUi();
+	};
+	source.onerror = function () {
+		net.online = false;
+		if (!opened) {
+			source.close();
+			setStatus("서버 연결 실패: " + (NET_SERVER || "이 서버"));
+		} else {
+			setStatus("연결 끊김, 재접속 중…");   // EventSource 가 자동으로 재접속
+		}
+	};
+	source.onmessage = function (event) { onNetMessage(JSON.parse(event.data)); };
+}
+
+/* 화면 좌표 → 격자 칸. 격자 밖이면 null */
+function cellAt(event) {
+	var rect = document.getElementById("map").getBoundingClientRect();
+	var position = Module.getMap().ScreenToMapPointEX(
+		new Module.JSVector2D(event.clientX - rect.left, event.clientY - rect.top));
+	if (!position) return null;
+
+	var x = Math.floor((position.Longitude - WEST) / CELL_LON);
+	var y = Math.floor((NORTH - position.Latitude) / CELL_LAT);
+	return (x >= 0 && x < GRID && y >= 0 && y < GRID) ? { x: x, y: y } : null;
+}
+
+/* 이전 칸과 현재 칸 사이를 이어서 칠해, 빠르게 드래그해도 끊기지 않게 함 */
+function paintTo(cell) {
+	if (!cell) {
+		lastCell = null;
+		return;
+	}
+	var from = lastCell || cell;
+	var steps = Math.max(Math.abs(cell.x - from.x), Math.abs(cell.y - from.y), 1);
+	for (var i = 1; i <= steps; i++) {
+		paintCell(
+			Math.round(from.x + (cell.x - from.x) * i / steps),
+			Math.round(from.y + (cell.y - from.y) * i / steps));
+	}
+	lastCell = cell;
+}
+
+/* 좌클릭은 원래 지도 이동이므로, 그리기 모드에서는 엔진보다 먼저 가로챔.
+   우클릭(회전)과 휠(확대/축소)은 그대로 동작 */
+function bindMouse() {
+	var map = document.getElementById("map");
+
+	function intercept(event) {
+		event.preventDefault();
+		event.stopPropagation();
+	}
+
+	window.addEventListener("mousedown", function (event) {
+		if (!paintMode || event.button !== 0 || !map.contains(event.target)) return;
+		intercept(event);
+		var cell = cellAt(event);
+		if (fillMode) {
+			if (cell) fillArea(cell.x, cell.y);
+			return;
+		}
+		painting = true;
+		lastCell = null;
+		paintTo(cell);
+	}, true);
+
+	window.addEventListener("mousemove", function (event) {
+		if (!painting) return;
+		intercept(event);
+		paintTo(cellAt(event));
+	}, true);
+
+	window.addEventListener("mouseup", function (event) {
+		if (!painting || event.button !== 0) return;
+		intercept(event);
+		painting = false;
+	}, true);
+}
+
+function createToolbar() {
+	var toolbar = document.getElementById("toolbar");
+	var tools = [];
+
+	function addButton(label, onClick) {
+		var button = document.createElement("button");
+		button.textContent = label;
+		button.onclick = function () { onClick(button); };
+		toolbar.appendChild(button);
+		return button;
+	}
+
+	function select(button, color) {
+		tools.forEach(function (b) { b.classList.remove("selected"); });
+		button.classList.add("selected");
+		currentColor = color;
+	}
+
+	COLORS.forEach(function (color) {
+		var button = addButton("", function (b) { select(b, color); });
+		button.className = "color";
+		button.style.background = color;
+		button.title = color;
+		tools.push(button);
+		if (color === currentColor) button.classList.add("selected");
+	});
+
+	tools.push(addButton("지우개", function (b) { select(b, null); }));
+	addButton("채우기: 끔", function (b) {
+		fillMode = !fillMode;
+		b.textContent = fillMode ? "채우기: 켬" : "채우기: 끔";
+	});
+	addButton("전체 지우기", clearAll);
+	addButton("모드: 그리기", function (b) {
+		paintMode = !paintMode;
+		b.textContent = paintMode ? "모드: 그리기" : "모드: 지도 이동";
+	});
+
+	createRoomBar();
+}
+
+/* 둘째 줄: 방 만들기 / 방 코드 입장 / 상태 / 업데이트 */
+function createRoomBar() {
+	var bar = document.getElementById("roombar");
+
+	roomUi.host = document.createElement("button");
+	roomUi.host.textContent = "방 만들기";
+	roomUi.host.onclick = function () { hostRoom(); };
+	bar.appendChild(roomUi.host);
+
+	roomUi.input = document.createElement("input");
+	roomUi.input.placeholder = "방 코드";
+	roomUi.input.maxLength = 5;
+	roomUi.input.onkeydown = function (e) { if (e.key === "Enter") joinRoom(roomUi.input.value); };
+	bar.appendChild(roomUi.input);
+
+	roomUi.join = document.createElement("button");
+	roomUi.join.textContent = "입장";
+	roomUi.join.onclick = function () { joinRoom(roomUi.input.value); };
+	bar.appendChild(roomUi.join);
+
+	net.status = document.createElement("span");
+	net.status.className = "status";
+	net.status.textContent = "접속 중…";
+	bar.appendChild(net.status);
+
+	roomUi.update = document.createElement("button");
+	roomUi.update.textContent = "업데이트";
+	roomUi.update.style.display = "none";
+	roomUi.update.onclick = runUpdate;
+	bar.appendChild(roomUi.update);
+
+	roomUi.version = document.createElement("span");
+	roomUi.version.className = "status";
+	roomUi.version.style.opacity = "0.6";
+	bar.appendChild(roomUi.version);
+
+	loadVersion();
+}
+</script>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>if (typeof Peer === "undefined") document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>');</script>
+<script src="xdworld/engine/XDWorldEM.js"></script>
+</body>
+</html>
