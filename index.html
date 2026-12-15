@@ -217,7 +217,7 @@ function clearAll() {
    방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 칸을 동시에 칠해도 모두 같은 결과 */
 var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
-var JOIN_TIMEOUT = 10000;                              // 방 접속 제한 시간(ms)
+var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
 var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호. 서로 다르면 접속 거부
 var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
 var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
@@ -409,10 +409,21 @@ function onGuest(conn) {
 function joinRoom(code) {
 	code = String(code || "").trim().toUpperCase();
 	if (net.mode || !code || !hasPeer()) return;
-	setStatus("방 " + code + " 접속 중…");
+	var stage = 1;   // 1 중개 서버 연결 → 2 방장과 직접 연결 → 3 방장 응답 대기
+	var STAGES = ["", "중개 서버 연결 중", "방장과 연결 중", "방장 응답 기다리는 중"];
+	var HINTS = [
+		"",
+		"중개 서버(0.peerjs.com)에 연결하지 못했어요. 이 네트워크가 막았을 수 있어요",
+		"방을 찾았지만 직접 연결이 안 돼요. 방화벽이나 네트워크 설정이 PC끼리 연결을 막았을 수 있어요",
+		"연결은 됐는데 방장이 응답하지 않아요. 방장 화면이 켜져 있는지 확인하세요"
+	];
+	function progress() { setStatus("방 " + code + " 접속 중… (" + stage + "/3 " + STAGES[stage] + ")"); }
+	progress();
 	var peer = new Peer();
 	var finished = false;
-	var timer = setTimeout(function () { fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초). 방 코드와 방장 상태를 확인하세요"); }, JOIN_TIMEOUT);
+	var timer = setTimeout(function () {
+		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + "/3 단계: " + STAGES[stage] + ") · " + HINTS[stage]);
+	}, JOIN_TIMEOUT);
 
 	function fail(text) {
 		if (finished) return;
@@ -426,8 +437,14 @@ function joinRoom(code) {
 		fail(e.type === "peer-unavailable" ? "방을 찾을 수 없음: " + code : "접속 실패: " + e.type);
 	});
 	peer.on("open", function () {
+		stage = 2;
+		progress();
 		var conn = peer.connect(ROOM_PREFIX + code, { reliable: true });
-		conn.on("open", function () { conn.send({ type: "hello", version: APP_VERSION }); });
+		conn.on("open", function () {
+			stage = 3;
+			progress();
+			conn.send({ type: "hello", version: APP_VERSION });
+		});
 		conn.on("data", function (m) {
 			p2p.lastSeen = Date.now();
 			if (m.type === "badversion") {
