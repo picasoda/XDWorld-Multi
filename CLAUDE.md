@@ -15,10 +15,11 @@ XDWorld-main(예제 모음)에서 그림판만 분리함 (2026-12-15). 친구에
 - 배포용 프로젝트이므로 그림판에 필요 없는 파일은 넣지 않는다.
 - 깃 저장소는 공개(Public)로 둔다. 상대는 로그인·초대 없이 받아서 업데이트함. `index.html` 의 VWorld 키가 공개되므로 새 비밀 값(개인 키·토큰)은 코드에 넣지 않는다. 올리기(push)·저장소 만들기는 사용자 확인 후에 한다.
 - 버전은 깃 커밋 번호. 고친 내용을 커밋·push 해야 상대에게 업데이트됨.
+- 배포 받는 사람에게 설치 조건(Python, Git, 계정, 명령어 입력 등)을 늘리지 않는다. `start.bat` 더블클릭만으로 설치·업데이트·실행이 되어야 한다.
 
 ## 구조
-- `start.bat` : 실행기 (더블클릭). `launcher.py` 를 실행
-- `launcher.py` : 최신 받기(`git pull`) → 내 PC 서버 → 브라우저. `/launcher/info`, `/launcher/update` 제공
+- `start.bat` : 실행기 (더블클릭). 이 파일 하나만 보내면 설치까지 됨. `launcher.ps1` 을 받아 실행
+- `launcher.ps1` : GitHub 최신 커밋 확인 → 바뀌었으면 zip 으로 받아 덮어쓰기 → 내 PC 파일 서버 → 브라우저. `/launcher/info`, `/launcher/update` 제공. Python·Git 필요 없음 (UTF-8 BOM 으로 저장)
 - `index.html` : 그림판 페이지 (방 만들기·입장, 버전 확인)
 - `server.py` : 파일 제공 + 서버 방식 멀티플레이(P2P 가 막힌 망용), `--share` 인터넷 링크
 - `xdworld/` : XDWorld 엔진 2.33.1 (`engine/`, `worker/`)
@@ -28,6 +29,6 @@ XDWorld-main(예제 모음)에서 그림판만 분리함 (2026-12-15). 친구에
 - [docs/pixel-paint.md](docs/pixel-paint.md) : 그림판 구현, 방 코드 멀티플레이(P2P), 버전 확인·업데이트, 실행기, 서버 방식(`--share`, `?server=`), 회사망 점검 결과
 
 ## 다음 할 일
-1. GitHub 공개 저장소 만들고 push (VS Code `Publish Branch` → Public)
+1. 실행기 변경 push 후 상대에게 `start.bat` 전달
 2. 두 PC 방 코드 접속 시험 (방장 탭 + 참가 탭 10초 안에 연결되면 성공, 와이파이 PC 1회)
 3. 시험이 실패하면 중계 서버(TURN) 또는 서버 방식(`--share`) 유지 여부 결정

@@ -27,7 +27,6 @@ ROOT = os.path.abspath(os.path.dirname(__file__))
 PAGE = "/index.html"
 MAX_CELLS = 64 * 64
 PUBLIC = ("/xdworld/", "/resource/", "/index.html")
-LAUNCHER_API = None   # 실행기가 {"info": 함수, "update": 함수} 를 넣어 줌
 
 lock = threading.Lock()
 cells = {}        # 칸 번호(str) → 색
@@ -76,9 +75,6 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.startswith("/paint/events"):
             self.stream_events()
             return
-        if self.path == "/launcher/info":
-            self.launcher_call("info")
-            return
         # 링크로 공개되므로 그림판에 필요한 파일만 제공
         path = posixpath.normpath(urllib.parse.unquote(self.path.split("?")[0].split("#")[0]))
         if not path.startswith(PUBLIC):
@@ -86,24 +82,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
-    def launcher_call(self, name):
-        """실행기(launcher.py)가 켠 서버에서만 동작. 내 PC 브라우저에서 온 요청만 받음"""
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-        if LAUNCHER_API is None or host not in ("localhost", "127.0.0.1"):
-            self.send_error(404)
-            return
-        body = json.dumps(LAUNCHER_API[name](), ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
     def do_POST(self):
-        if self.path == "/launcher/update":
-            self.launcher_call("update")
-            return
         if self.path != "/paint/send":
             self.send_error(404)
             return
@@ -175,7 +154,7 @@ def print_share_links(url):
     print("\n  ★ 공유 링크 준비됨", flush=True)
     print(f"    상대 (파일 없음) : {url}{PAGE}?server=.")
     print(f"    상대 (파일 있음) : http://localhost:8765{PAGE}?server={url}")
-    print("                       ↑ 상대 PC에서 실행기(start.bat) 또는 python -m http.server 8765 실행 후\n", flush=True)
+    print("                       ↑ 상대 PC에서 실행기(start.bat) 실행 후\n", flush=True)
 
 
 def start_share():

@@ -44,18 +44,31 @@
 - 검증 상태: 문법·실행기 요청만 확인. 두 PC 실제 접속은 사용자가 확인 (2026-12-15 시점 미확인)
 
 ### 버전 확인과 업데이트
-- 실행기로 열면 `/launcher/info` 가 깃 커밋 번호를 알려 줌 → 화면 오른쪽에 `v 번호`
+- 버전 = 깃 커밋 번호 7자리. 실행기가 `/launcher/info` 로 알려 줌 → 화면 오른쪽에 `v 번호`
+  - 배포 받은 폴더: `.version` 파일의 번호 (마지막으로 받은 커밋)
+  - 개발 폴더(`.git` 있음): 현재 커밋 번호 (`git rev-parse`). push 해야 상대와 번호가 같아짐
 - 접속할 때 서로 번호를 보내 다르면 접속 거부, 참가자 화면에 `업데이트` 버튼
-- 버튼 → `POST /launcher/update` → `git pull --ff-only` → 자동 새로고침
+- 버튼 → `POST /launcher/update` → 실행기가 최신 받기 → 자동 새로고침
 - 둘 중 하나가 `dev`(실행기 없이 연 화면)이면 비교하지 않음
-- `/launcher/*` 는 실행기가 켠 서버에서만 동작하고 `localhost`/`127.0.0.1` 로 온 요청만 받음 (공유 링크로는 404)
 
-### 실행기
-- 배포 받은 사람: `start.bat` 더블클릭 → [launcher.py](../launcher.py)
-  1. `git pull --ff-only` 로 최신 파일 받기 (실패해도 지금 파일로 실행)
-  2. 내 PC(127.0.0.1) 에서 8765~8769 중 빈 포트에 서버 켜기
-  3. 브라우저 열기
-- 필요: Python, Git (처음 한 번 설치). 저장소는 공개라 로그인·초대 없이 `git clone` 과 `git pull` 가능
+### 실행기 (설치 필요 없음: Windows 기본 PowerShell 만 사용)
+- 배포: 상대에게 `start.bat` 파일 하나만 보내면 됨
+- `start.bat` 더블클릭
+  1. 옆에 프로그램 파일이 없으면(바탕화면 등) `XDWorld-Multi` 폴더를 만들어 그 안에 설치
+  2. `launcher.ps1` 이 없으면 GitHub raw 에서 받음
+  3. [launcher.ps1](../launcher.ps1) 실행
+- `launcher.ps1`
+  1. GitHub API 로 `main` 최신 커밋 번호 확인 (`api.github.com/repos/picasoda/XDWorld-Multi/commits/main`)
+  2. `.version` 과 다르면 그 커밋의 zip(약 17MB, `codeload.github.com`)을 받아 폴더에 덮어쓰고 `.version` 갱신
+  3. 실패해도 이미 받은 파일이 있으면 그대로 실행. 처음인데 실패하면 안내 후 종료
+  4. `HttpListener` 로 `http://localhost:8765~8769` 중 빈 포트에 파일 서버 → 브라우저 열기
+  - 개발 폴더(`.git` 있음)에서는 덮어쓰지 않음 (작업 중 파일 보호)
+  - 제공 파일: `index.html`, `xdworld/`, `resource/` 만. 그 밖은 404
+  - 실행기 자신도 업데이트로 덮어써짐 → 다음 실행부터 새 실행기
+  - PowerShell 5.1 이 한글을 읽도록 `launcher.ps1` 은 UTF-8 BOM 으로 저장
+  - `start.bat` 은 CRLF. 업데이트로 자신이 덮어써져도 안전하도록 마지막 실행 부분을 괄호 블록으로 묶음
+- 시험 (2026-12-15): 빈 폴더에서 1회 → 3초 만에 GitHub 에서 받고 서버 켜짐, 페이지·엔진(wasm)·버전 응답 정상, 폴더 밖 경로 404, 업데이트 재요청 "이미 최신"
+- 인터넷 브라우저로 받은 `start.bat` 은 처음 실행 때 Windows 보호 창이 뜰 수 있음 → `추가 정보` → `실행`
 - 서버는 파일 제공용. 그림은 서버가 아니라 방 코드(P2P)로 주고받음
 
 ## 멀티플레이 (서버 방식, P2P 가 막힌 망용)
@@ -115,6 +128,6 @@
 - 정적 서버로 열면 새로고침 시 그림이 사라짐 (저장 기능 없음)
 
 ## 실행
-- 배포용: `start.bat` (실행기, 최신 받기 + 서버 + 브라우저)
+- 배포용: `start.bat` (설치 없이 최신 받기 + 서버 + 브라우저)
 - 서버 방식: `python server.py` (또는 `--share`) → `http://localhost:8770/index.html?server=.`
 - 혼자: `python -m http.server 8765` → `http://localhost:8765/index.html`
