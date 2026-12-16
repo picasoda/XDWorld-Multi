@@ -32,10 +32,14 @@ XDWorld 지도 위 멀티플레이 프로젝트. 첫 번째는 픽셀 그림판.
   2. `.version` 과 다르면 그 커밋의 zip(`codeload.github.com`)을 받아 그림판 파일(`index.html`, `xdworld/`, `resource/`)만 데이터 폴더에 덮어쓰고 `.version` 갱신. 실패해도 받은 파일이 있으면 그대로 실행
   3. zip 안의 `XDWorld-Multi.exe` 가 다르면 실행 중인 exe 를 `.old` 로 비키고 그 자리에 새 exe → 다시 시작 (다음 실행 때 `.old` 삭제)
   4. `http://localhost:8765~8769` 중 빈 포트에 파일 서버 (`index.html`, `xdworld/`, `resource/` 만 제공)
-  5. 창의 버튼으로 그림판 열기: `방 만들기` = `?host=1`, `입장` = `?join=코드`, `혼자 열기` = 주소만
+  5. 준비되면 메인 화면으로 전환
 - 데이터 폴더: 기본 `%LOCALAPPDATA%\XDWorld-Multi`. 창의 `변경` 으로 바꾸면 레지스트리 `HKCU\Software\XDWorld-Multi\InstallDir` 에 저장
 - 개발 폴더(exe 옆에 `.git` 있음)에서는 그 폴더를 그대로 쓰고 덮어쓰지 않음. 버전은 현재 커밋 번호
-- 페이지가 쓰는 주소: `/launcher/info` (버전), `POST /launcher/update` (업데이트)
+- 화면 2개
+  - 업데이트 화면: 시작할 때 나옴. 버전, 진행률, 업데이트 확인, 파일 위치. 메인의 `업데이트` 버튼으로 다시 열 수 있음
+  - 메인 화면: `새 방 만들기` = `?host=1`, 내 방 목록의 `열기` = `?host=코드`, `입장` = `?join=코드`, `혼자 열기` = 주소만
+- 내 방 목록: `%LOCALAPPDATA%\XDWorld-Multi\rooms.txt`. 페이지가 방장으로 방을 열 때 등록됨
+- 페이지가 쓰는 주소: `/launcher/info` (버전), `POST /launcher/update` (업데이트), `POST /launcher/room?code=코드` (방 목록 등록)
 - 창을 닫으면 서버가 꺼져 그림판도 멈춤 (최소화는 괜찮음)
 - 시험 옵션: `--test` (창 숨김, 다시 시작 안 함), `--dir 경로` (데이터 폴더 지정, 저장 안 함)
 - 서명 안 된 exe 라 처음 실행 때 Windows 보호 창이 뜰 수 있음 → `추가 정보` → `실행`

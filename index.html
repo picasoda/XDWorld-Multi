@@ -607,6 +607,7 @@ function myRoom() {
 function rememberRoom(code) {
 	try { localStorage.setItem(MY_ROOM_KEY, code); } catch (e) {}
 	history.replaceState(null, "", "?host=" + code);   // 새로고침하면 새 방이 아니라 이 방을 다시 열게
+	fetch("/launcher/room?code=" + code, { method: "POST" }).catch(function () {});   // 실행기의 내 방 목록에 올림
 }
 
 function hostMeta(channel) {

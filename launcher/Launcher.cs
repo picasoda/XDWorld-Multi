@@ -262,6 +262,54 @@ class AppFiles
     }
 }
 
+/* 내가 만든 방 목록. 한 줄 = "코드<TAB>마지막으로 연 시간", 최근 것이 위 */
+static class RoomList
+{
+    public static string FilePath;
+    static readonly object Gate = new object();
+
+    public static List<KeyValuePair<string, string>> Load()
+    {
+        var list = new List<KeyValuePair<string, string>>();
+        lock (Gate)
+        {
+            try
+            {
+                if (File.Exists(FilePath))
+                    foreach (string line in File.ReadAllLines(FilePath))
+                    {
+                        string[] a = line.Split('\t');
+                        if (a.Length == 2 && Valid(a[0])) list.Add(new KeyValuePair<string, string>(a[0], a[1]));
+                    }
+            }
+            catch { }
+        }
+        return list;
+    }
+
+    public static bool Valid(string code)
+    {
+        return code != null && System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Z2-9]{5}$");
+    }
+
+    public static void Touch(string code) { Change(code, true); }
+    public static void Remove(string code) { Change(code, false); }
+
+    static void Change(string code, bool add)
+    {
+        lock (Gate)
+        {
+            var list = Load();
+            list.RemoveAll(r => r.Key == code);
+            if (add) list.Insert(0, new KeyValuePair<string, string>(code, DateTime.Now.ToString("yyyy-MM-dd HH:mm")));
+            var lines = new List<string>();
+            foreach (var r in list) lines.Add(r.Key + "\t" + r.Value);
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            File.WriteAllLines(FilePath, lines.ToArray());
+        }
+    }
+}
+
 /* 데이터 폴더 파일을 내 PC 에서만 제공하는 서버 + 페이지가 쓰는 /launcher/info, /launcher/update */
 class FileServer
 {
@@ -277,6 +325,7 @@ class FileServer
     public int Port;
     public Func<AppFiles> Files;            // 데이터 폴더가 바뀔 수 있어서 매번 물어봄
     public Func<UpdateResult> RunUpdate;    // 페이지의 [업데이트] 버튼
+    public Action RoomsChanged;             // 페이지가 방을 열어서 목록이 바뀜
 
     public bool Start()
     {
@@ -340,6 +389,20 @@ class FileServer
                 return;
             }
 
+            if (path == "/launcher/room" && ctx.Request.HttpMethod == "POST")
+            {
+                string code = ctx.Request.QueryString["code"];
+                string origin = ctx.Request.Headers["Origin"];
+                bool ok = RoomList.Valid(code) && origin == "http://localhost:" + Port;   // 이 실행기가 연 페이지만
+                if (ok)
+                {
+                    RoomList.Touch(code);
+                    RoomsChanged();
+                }
+                SendJson(ctx, "{\"ok\":" + (ok ? "true" : "false") + "}");
+                return;
+            }
+
             bool allowed = false;
             foreach (string p in PublicPaths) if (path.StartsWith(p)) allowed = true;
             string file = Path.GetFullPath(Path.Combine(files.Dir, path.TrimStart('/').Replace('/', '\\')));
@@ -380,6 +443,7 @@ class FileServer
     }
 }
 
+/* 창: 업데이트 화면 → (준비되면) 메인 화면. 메인 화면 = 방 만들기 · 내 방 목록 · 코드 입장 */
 class LauncherForm : Form
 {
     AppFiles files;
@@ -387,12 +451,14 @@ class LauncherForm : Form
     readonly bool testMode;          // --test: 창을 숨김 (자동 시험용)
     readonly string overrideDir;     // --dir 경로: 데이터 폴더 지정 (시험용, 저장 안 함)
     bool busy;
+    bool stayOnUpdate;               // 사용자가 직접 업데이트 화면을 연 경우: 끝나도 메인으로 자동 이동 안 함
 
+    Panel pnlUpdate, pnlMain;
     TextBox txtDir, txtCode;
-    Label lblCurrent, lblLatest, lblStatus;
+    Label lblCurrent, lblLatest, lblStatus, lblVersion, lblEmpty;
     ProgressBar progress;
-    Button btnChange, btnOpenDir, btnCheck, btnHost, btnJoin, btnSolo;
-    GroupBox grpRoom;
+    Button btnChange, btnOpenDir, btnCheck, btnBack, btnOpenRoom, btnRemoveRoom;
+    ListView lstRooms;
 
     public LauncherForm(string[] args)
     {
@@ -402,8 +468,10 @@ class LauncherForm : Form
             if (args[i] == "--dir" && i + 1 < args.Length) overrideDir = args[++i];
         }
         files = AppFiles.Resolve(overrideDir);
+        RoomList.FilePath = Path.Combine(overrideDir != null ? files.Dir : AppFiles.DefaultDir, "rooms.txt");
         server.Files = delegate { return files; };
         server.RunUpdate = delegate { return RunUpdateFromPage(); };
+        server.RoomsChanged = delegate { if (IsHandleCreated) BeginInvoke((Action)LoadRooms); };
         BuildUi();
         if (testMode)
         {
@@ -414,59 +482,152 @@ class LauncherForm : Form
 
     void BuildUi()
     {
-        Text = "XDWorld-Multi 실행기";
+        Text = "XDWorld-Multi";
         try { Icon = Icon.ExtractAssociatedIcon(AppFiles.ExePath); } catch { }
         Font = new Font("맑은 고딕", 9f);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(500, 300);
+        ClientSize = new Size(420, 430);
 
-        var title = new Label { Text = "XDWorld-Multi", Font = new Font("맑은 고딕", 15f, FontStyle.Bold), Location = new Point(16, 12), AutoSize = true };
-        Controls.Add(title);
+        pnlUpdate = new Panel { Dock = DockStyle.Fill };
+        pnlMain = new Panel { Dock = DockStyle.Fill, Visible = false };
+        BuildUpdatePanel();
+        BuildMainPanel();
+        Controls.Add(pnlUpdate);
+        Controls.Add(pnlMain);
+        RefreshInfo();
+        LoadRooms();
+    }
 
-        Controls.Add(new Label { Text = "파일 위치", Location = new Point(16, 58), AutoSize = true });
-        txtDir = new TextBox { Location = new Point(90, 55), Width = 238, ReadOnly = true };
-        btnChange = new Button { Text = "변경", Location = new Point(334, 53), Width = 60 };
-        btnOpenDir = new Button { Text = "폴더 열기", Location = new Point(400, 53), Width = 84 };
+    static Label Title(string text)
+    {
+        return new Label { Text = text, Font = new Font("맑은 고딕", 15f, FontStyle.Bold), Location = new Point(16, 12), AutoSize = true };
+    }
+
+    void BuildUpdatePanel()
+    {
+        var p = pnlUpdate.Controls;
+        p.Add(Title("업데이트"));
+
+        p.Add(new Label { Text = "현재 버전", Location = new Point(20, 72), AutoSize = true });
+        lblCurrent = new Label { Location = new Point(100, 72), AutoSize = true };
+        p.Add(new Label { Text = "최신 버전", Location = new Point(20, 100), AutoSize = true });
+        lblLatest = new Label { Text = "-", Location = new Point(100, 100), AutoSize = true };
+        p.AddRange(new Control[] { lblCurrent, lblLatest });
+
+        progress = new ProgressBar { Location = new Point(20, 142), Width = 380, Height = 16 };
+        lblStatus = new Label { Location = new Point(20, 168), Width = 380, Height = 40 };
+        p.AddRange(new Control[] { progress, lblStatus });
+
+        btnCheck = new Button { Text = "업데이트 확인", Location = new Point(20, 216), Size = new Size(380, 32) };
+        btnCheck.Click += async delegate { await RunUpdateAsync(); };
+        p.Add(btnCheck);
+
+        p.Add(new Label { Text = "파일 위치", Location = new Point(20, 280), AutoSize = true });
+        txtDir = new TextBox { Location = new Point(20, 304), Width = 380, ReadOnly = true };
+        btnChange = new Button { Text = "변경", Location = new Point(20, 334), Size = new Size(80, 28) };
+        btnOpenDir = new Button { Text = "폴더 열기", Location = new Point(108, 334), Size = new Size(90, 28) };
         btnChange.Click += delegate { ChangeDir(); };
         btnOpenDir.Click += delegate { if (Directory.Exists(files.Dir)) Process.Start("explorer.exe", "\"" + files.Dir + "\""); };
-        Controls.AddRange(new Control[] { txtDir, btnChange, btnOpenDir });
+        p.AddRange(new Control[] { txtDir, btnChange, btnOpenDir });
 
-        Controls.Add(new Label { Text = "현재 버전", Location = new Point(16, 92), AutoSize = true });
-        lblCurrent = new Label { Location = new Point(90, 92), AutoSize = true };
-        Controls.Add(new Label { Text = "최신 버전", Location = new Point(200, 92), AutoSize = true });
-        lblLatest = new Label { Text = "-", Location = new Point(274, 92), AutoSize = true };
-        btnCheck = new Button { Text = "업데이트 확인", Location = new Point(384, 87), Width = 100 };
-        btnCheck.Click += async delegate { await RunUpdateAsync(); };
-        Controls.AddRange(new Control[] { lblCurrent, lblLatest, btnCheck });
+        btnBack = new Button { Text = "메인으로", Location = new Point(310, 386), Size = new Size(90, 30), Visible = false };
+        btnBack.Click += delegate { ShowMain(); };
+        p.Add(btnBack);
+    }
 
-        progress = new ProgressBar { Location = new Point(16, 124), Width = 468, Height = 16 };
-        lblStatus = new Label { Location = new Point(16, 146), Width = 468, Height = 20 };
-        Controls.AddRange(new Control[] { progress, lblStatus });
+    void BuildMainPanel()
+    {
+        var p = pnlMain.Controls;
+        p.Add(Title("XDWorld-Multi"));
 
-        grpRoom = new GroupBox { Text = "그림판", Location = new Point(16, 172), Size = new Size(468, 92), Enabled = false };
-        btnHost = new Button { Text = "방 만들기", Location = new Point(14, 26), Size = new Size(110, 30) };
-        txtCode = new TextBox { Location = new Point(150, 30), Width = 80, MaxLength = 5, CharacterCasing = CharacterCasing.Upper };
-        btnJoin = new Button { Text = "입장", Location = new Point(236, 26), Size = new Size(70, 30) };
-        btnSolo = new Button { Text = "혼자 열기", Location = new Point(344, 26), Size = new Size(110, 30) };
-        var hint = new Label { Text = "방 코드 5글자를 넣고 입장. 방장은 [방 만들기] 후 나온 코드를 알려 주세요.", Location = new Point(14, 64), AutoSize = true, ForeColor = Color.DimGray };
+        var btnHost = new Button { Text = "새 방 만들기", Location = new Point(20, 58), Size = new Size(380, 36) };
         btnHost.Click += delegate { OpenPage("?host=1"); };
+        p.Add(btnHost);
+
+        p.Add(new Label { Text = "내 방 목록", Location = new Point(20, 112), AutoSize = true });
+        lstRooms = new ListView { Location = new Point(20, 136), Size = new Size(380, 140), View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
+        lstRooms.Columns.Add("방 코드", 130);
+        lstRooms.Columns.Add("마지막으로 연 시간", 225);
+        lstRooms.SelectedIndexChanged += delegate { RefreshRoomButtons(); };
+        lstRooms.DoubleClick += delegate { OpenSelectedRoom(); };
+        lblEmpty = new Label { Text = "만든 방이 여기에 나와요", Location = new Point(140, 200), AutoSize = true, ForeColor = Color.DimGray, BackColor = SystemColors.Window };
+        p.Add(lblEmpty);
+        p.Add(lstRooms);
+
+        btnOpenRoom = new Button { Text = "열기", Location = new Point(20, 284), Size = new Size(90, 28) };
+        btnRemoveRoom = new Button { Text = "목록에서 빼기", Location = new Point(118, 284), Size = new Size(120, 28) };
+        btnOpenRoom.Click += delegate { OpenSelectedRoom(); };
+        btnRemoveRoom.Click += delegate
+        {
+            if (lstRooms.SelectedItems.Count == 0) return;
+            string code = lstRooms.SelectedItems[0].Text;
+            if (MessageBox.Show(this, code + " 방을 목록에서 뺄까요?", "목록에서 빼기", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+            RoomList.Remove(code);
+            LoadRooms();
+        };
+        p.AddRange(new Control[] { btnOpenRoom, btnRemoveRoom });
+
+        p.Add(new Label { Text = "방 코드로 입장", Location = new Point(20, 334), AutoSize = true });
+        txtCode = new TextBox { Location = new Point(130, 331), Width = 90, MaxLength = 5, CharacterCasing = CharacterCasing.Upper };
+        var btnJoin = new Button { Text = "입장", Location = new Point(228, 328), Size = new Size(70, 28) };
+        var btnSolo = new Button { Text = "혼자 열기", Location = new Point(306, 328), Size = new Size(94, 28) };
         btnJoin.Click += delegate { Join(); };
         txtCode.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Join(); } };
         btnSolo.Click += delegate { OpenPage(""); };
-        grpRoom.Controls.AddRange(new Control[] { btnHost, txtCode, btnJoin, btnSolo, hint });
-        Controls.Add(grpRoom);
+        p.AddRange(new Control[] { txtCode, btnJoin, btnSolo });
 
-        Controls.Add(new Label { Text = "이 창을 닫으면 그림판이 멈춰요 (최소화는 괜찮아요)", Location = new Point(16, 274), AutoSize = true, ForeColor = Color.DimGray });
+        lblVersion = new Label { Location = new Point(20, 394), AutoSize = true, ForeColor = Color.DimGray };
+        var btnUpdate = new Button { Text = "업데이트", Location = new Point(310, 386), Size = new Size(90, 30) };
+        btnUpdate.Click += delegate { ShowUpdate(true); };
+        p.AddRange(new Control[] { lblVersion, btnUpdate });
+    }
 
-        RefreshInfo();
+    void ShowMain()
+    {
+        stayOnUpdate = false;
+        pnlUpdate.Visible = false;
+        pnlMain.Visible = true;
+        LoadRooms();
+        txtCode.Focus();
+    }
+
+    void ShowUpdate(bool byUser)
+    {
+        stayOnUpdate = byUser;
+        pnlMain.Visible = false;
+        pnlUpdate.Visible = true;
+        btnBack.Visible = files.Installed && server.Port != 0 && !busy;
+    }
+
+    void LoadRooms()
+    {
+        lstRooms.BeginUpdate();
+        lstRooms.Items.Clear();
+        foreach (KeyValuePair<string, string> room in RoomList.Load())
+            lstRooms.Items.Add(new ListViewItem(new[] { room.Key, room.Value }));
+        lstRooms.EndUpdate();
+        lblEmpty.Visible = lstRooms.Items.Count == 0;
+        if (lblEmpty.Visible) lblEmpty.BringToFront();
+        RefreshRoomButtons();
+    }
+
+    void RefreshRoomButtons()
+    {
+        btnOpenRoom.Enabled = btnRemoveRoom.Enabled = lstRooms.SelectedItems.Count > 0;
+    }
+
+    void OpenSelectedRoom()
+    {
+        if (lstRooms.SelectedItems.Count > 0) OpenPage("?host=" + lstRooms.SelectedItems[0].Text);
     }
 
     void RefreshInfo()
     {
         txtDir.Text = files.Dir + (files.Dev ? "  (개발 폴더)" : "");
         lblCurrent.Text = files.Installed ? files.ShortVersion() : "받기 전";
+        lblVersion.Text = files.Installed ? "v " + files.ShortVersion() : "";
         btnChange.Enabled = !files.Dev && !busy;
         btnCheck.Enabled = !busy;
     }
@@ -497,13 +658,13 @@ class LauncherForm : Form
         await RunUpdateAsync();
     }
 
-    /* 업데이트 → (실행기가 바뀌었으면 다시 시작) → 서버 켜기 → 방 기능 열기 */
+    /* 업데이트 → (실행기가 바뀌었으면 다시 시작) → 서버 켜기 → 메인 화면 */
     async Task RunUpdateAsync()
     {
         if (busy) return;
         busy = true;
         RefreshInfo();
-        grpRoom.Enabled = false;
+        btnBack.Visible = false;
         AppFiles target = files;
         UpdateResult r = await Task.Run(() => target.Update(Progress));
         busy = false;
@@ -530,9 +691,9 @@ class LauncherForm : Form
             SetStatus(0, "포트 8765~8769 가 모두 사용 중이에요. 이미 열린 실행기가 있는지 확인하세요");
             return;
         }
-        SetStatus(100, r.Message + (r.Ok ? " · 준비 완료" : " · 지금 파일로 실행해요"));
-        grpRoom.Enabled = true;
-        txtCode.Focus();
+        SetStatus(100, r.Message);
+        if (stayOnUpdate) btnBack.Visible = true;
+        else ShowMain();
     }
 
     void ShowLatest()
