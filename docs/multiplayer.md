@@ -26,7 +26,10 @@
 - 처음 한 번: 프로젝트 생성(리전 서울) → SQL Editor 에서 [supabase.sql](../supabase.sql) 실행. Realtime 설정의 `Allow public access` 는 켜 둠(기본값)
 - 저장: `paint_rooms` 방 1줄 = 4096글자 그림 + 번호 `rev`. 테이블 직접 접근은 막고 `paint_create`, `paint_get`, `paint_apply` 함수로만 접근
 - 실시간: `paint_apply` 가 저장 후 `paint:코드` 채널로 변경을 뿌림. `rev` 가 이어지지 않으면 그림을 다시 받음. 접속자 수는 Presence
-- 그림이 서버에 있어서 방을 만든 사람이 나가도 방은 유지됨
+- 그림(세이브)은 서버에 남고, **방장이 열어 둔 동안만** 입장 가능
+  - 방장 여부는 Presence 의 `host` 값. 입장 때 5초 안에 방장이 안 보이면 거부, 방장이 5초 넘게 없으면 참가자를 내보냄 (`HOST_WAIT`)
+  - 내가 마지막으로 만든 방 코드는 브라우저 `localStorage` 에 저장 → `내 방 열기 (코드)` 버튼. 방장 화면 주소는 `?host=코드` 라 새로고침해도 같은 방
+  - 방장 확인은 페이지에서만 함 (DB 함수는 막지 않음)
 - 조건: `cdn.jsdelivr.net` (SDK), `*.supabase.co` 443 웹소켓. 무료는 동시 접속 200, 초당 메시지 100, 1주 미사용 시 일시정지
 
 ## 버전 확인과 업데이트

@@ -369,7 +369,7 @@ function hasPeer() {
 }
 
 function hostRoom(attempt) {
-	if (SUPABASE_URL) return supaStart(null);
+	if (SUPABASE_URL) return supaStart(null, true);
 	if (net.mode || !hasPeer()) return;
 	attempt = attempt || 0;
 	var code = makeCode();
@@ -448,7 +448,7 @@ function onGuest(conn) {
 /* ---------- 참가자 ---------- */
 function joinRoom(code) {
 	code = String(code || "").trim().toUpperCase();
-	if (SUPABASE_URL) return code ? supaStart(code) : undefined;
+	if (SUPABASE_URL) return code ? supaStart(code, false) : undefined;
 	if (net.mode || !code || !hasPeer()) return;
 	showDiag("");
 
@@ -586,7 +586,25 @@ function guestBeat() {
    그림은 DB 의 방 1줄(4096글자 + 번호 rev)에 저장. 변경은 paint_apply 함수로 보내면 DB 가 저장하고 방 전체에 뿌림 (supabase.sql)
    받은 rev 가 이어지지 않으면 놓친 것이므로 그림을 다시 받음. 접속자 수는 Realtime Presence
    그림이 서버에 있어서, 방을 만든 사람이 나가도 방은 유지됨 */
-var supa = { client: null, channel: null, rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false };
+var supa = { client: null, channel: null, rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null };
+var HOST_WAIT = 5000;   // 입장할 때 방장을 기다리는 시간, 방장이 사라진 뒤 방을 닫기까지의 시간(ms). 방장 새로고침은 견디게
+var MY_ROOM_KEY = "xdmulti-my-room";   // 내가 만든 방 코드 (이 브라우저에 저장)
+
+function myRoom() {
+	try { return localStorage.getItem(MY_ROOM_KEY) || ""; } catch (e) { return ""; }
+}
+
+function rememberRoom(code) {
+	try { localStorage.setItem(MY_ROOM_KEY, code); } catch (e) {}
+	history.replaceState(null, "", "?host=" + code);   // 새로고침하면 새 방이 아니라 이 방을 다시 열게
+}
+
+function hostPresent(channel) {
+	var state = channel.presenceState();
+	return Object.keys(state).some(function (k) {
+		return state[k].some(function (p) { return p.host; });
+	});
+}
 
 function loadSupa(done, fail) {
 	if (supa.client) return done();
@@ -630,14 +648,15 @@ function supaResync() {
 	});
 }
 
-/* code 가 없으면 새 방 만들기, 있으면 그 방에 입장 */
-function supaStart(code) {
+/* code 가 없으면 새 방 만들기. 있으면 asHost 일 때 방장으로 다시 열고, 아니면 방장이 열어 둔 동안만 입장 */
+function supaStart(code, asHost) {
 	if (net.mode || supa.busy) return;
 	supa.busy = true;
 	showDiag("");
 	var over = false;
 	var stage = "Supabase 불러오는 중";
 	var channel = null;
+	var hostTimer = null;
 	setStatus(stage + "…");
 	var timer = setTimeout(function () {
 		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + ") · 이 네트워크가 막았거나 Supabase 프로젝트가 일시정지됐어요");
@@ -647,6 +666,7 @@ function supaStart(code) {
 		over = true;
 		supa.busy = false;
 		clearTimeout(timer);
+		clearTimeout(hostTimer);
 	}
 	function fail(text) {
 		if (over) return;
@@ -697,25 +717,47 @@ function supaStart(code) {
 				supa.rev = m.rev;
 				onNetMessage(m.clear ? { type: "clear" } : { c: m.c });
 			});
+			function enter() {
+				end();
+				supa.channel = channel;
+				p2p.code = found.code;
+				net.mode = "supa";
+				net.online = true;
+				if (asHost) rememberRoom(found.code);
+				updateRoomUi();
+				supaLoadCells(found.room);
+				channel.track({ host: !!asHost });
+				supaResync();   // 구독 전에 바뀐 것
+			}
 			channel.on("presence", { event: "sync" }, function () {
+				if (!over && !asHost && hostPresent(channel)) enter();
 				if (supa.channel !== channel) return;
+				if (!asHost) {
+					if (hostPresent(channel)) {
+						clearTimeout(supa.awayTimer);
+						supa.awayTimer = null;
+					} else if (!supa.awayTimer) {
+						supa.awayTimer = setTimeout(function () {
+							if (supa.channel === channel) leaveRoom("방장이 방을 닫았어요");
+						}, HOST_WAIT);
+					}
+				}
 				var n = Object.keys(channel.presenceState()).length;
 				setStatus(roomLabel() + "접속 " + Math.max(n, 1) + "명");
 			});
 			channel.subscribe(function (status) {
 				if (status === "SUBSCRIBED") {
-					if (!over) {
-						end();
-						supa.channel = channel;
-						p2p.code = found.code;
-						net.mode = "supa";
-						net.online = true;
-						updateRoomUi();
-						supaLoadCells(found.room);
+					if (supa.channel === channel) {   // 끊겼다가 다시 붙음
+						channel.track({ host: !!asHost });
+						supaResync();
+					} else if (!over && asHost) {
+						enter();
+					} else if (!over && !hostTimer) {
+						step("방장 확인 중");
+						hostTimer = setTimeout(function () {
+							fail("방장이 방을 열지 않았어요: " + found.code);
+						}, HOST_WAIT);
 					}
-					if (supa.channel !== channel) return;
-					channel.track({});
-					supaResync();   // 구독 전이나 끊긴 사이에 바뀐 것
 				} else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
 					if (supa.channel === channel) setStatus(roomLabel() + "연결 끊김, 재접속 중…");
 				}
@@ -741,6 +783,8 @@ function supaLeave() {
 	var channel = supa.channel;
 	supa.channel = null;
 	supa.rev = 0;
+	clearTimeout(supa.awayTimer);
+	supa.awayTimer = null;
 	if (channel) supa.client.removeChannel(channel);
 }
 
@@ -800,8 +844,11 @@ function loadVersion(done) {
 /* 실행기의 [방 만들기] → ?host=1, [입장] → ?join=코드. 버전을 알고 난 뒤에 실행 */
 function autoRoom() {
 	var params = new URLSearchParams(location.search);
-	if (params.get("host") === "1") {
+	var host = (params.get("host") || "").toUpperCase();
+	if (host === "1") {
 		hostRoom();
+	} else if (SUPABASE_URL && host.length === 5) {
+		supaStart(host, true);
 	} else if (params.get("join")) {
 		roomUi.input.value = params.get("join").toUpperCase();
 		joinRoom(roomUi.input.value);
@@ -825,6 +872,11 @@ function updateRoomUi() {
 	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
 	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest" || net.mode === "supa") ? "" : "none";
 	if (roomUi.update && busy) roomUi.update.style.display = "none";
+	if (roomUi.mine) {
+		var mine = SUPABASE_URL ? myRoom() : "";
+		roomUi.mine.textContent = "내 방 열기 (" + mine + ")";
+		roomUi.mine.style.display = mine && !busy ? "" : "none";
+	}
 }
 
 /* 주소에 ?server= 가 있을 때만 파이썬 서버에 접속. 값이 . 이면 이 페이지를 연 서버 */
@@ -969,6 +1021,10 @@ function createRoomBar() {
 	roomUi.host.onclick = function () { hostRoom(); };
 	bar.appendChild(roomUi.host);
 
+	roomUi.mine = document.createElement("button");
+	roomUi.mine.onclick = function () { supaStart(myRoom(), true); };
+	bar.appendChild(roomUi.mine);
+
 	roomUi.input = document.createElement("input");
 	roomUi.input.placeholder = "방 코드";
 	roomUi.input.maxLength = 5;
@@ -1001,6 +1057,7 @@ function createRoomBar() {
 	roomUi.version.className = "status";
 	roomUi.version.style.opacity = "0.6";
 	bar.appendChild(roomUi.version);
+	updateRoomUi();
 
 	loadVersion(autoRoom);
 }
