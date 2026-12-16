@@ -221,6 +221,7 @@ function clearAll() {
    - 참가자(guest): 방 코드로 방장에 접속
    - 서버(server): ?server= 주소의 파이썬 서버 사용 (P2P 가 막힌 환경용)
    방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 칸을 동시에 칠해도 모두 같은 결과 */
+var FIREBASE_URL = "";                                 // Realtime Database 주소. 비어 있으면 PeerJS(P2P) 사용
 var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
@@ -279,6 +280,8 @@ function postNet(message) {
 		hostHandle(message, null);
 	} else if (net.mode === "guest") {
 		if (p2p.conn && p2p.conn.open) p2p.conn.send(message);
+	} else if (net.mode === "fire") {
+		firePost(message);
 	} else if (net.mode === "server") {
 		fetch(NET_SERVER + "/paint/send", {
 			method: "POST",
@@ -302,6 +305,7 @@ function setStatus(text) {
 function roomLabel() {
 	if (net.mode === "host") return "방 코드 " + p2p.code + " · ";
 	if (net.mode === "guest") return "방 " + p2p.code + " · ";
+	if (net.mode === "fire") return "방 코드 " + p2p.code + " · ";
 	return "";
 }
 
@@ -364,6 +368,7 @@ function hasPeer() {
 }
 
 function hostRoom(attempt) {
+	if (FIREBASE_URL) return fireStart(null);
 	if (net.mode || !hasPeer()) return;
 	attempt = attempt || 0;
 	var code = makeCode();
@@ -442,6 +447,7 @@ function onGuest(conn) {
 /* ---------- 참가자 ---------- */
 function joinRoom(code) {
 	code = String(code || "").trim().toUpperCase();
+	if (FIREBASE_URL) return code ? fireStart(code) : undefined;
 	if (net.mode || !code || !hasPeer()) return;
 	showDiag("");
 
@@ -575,6 +581,149 @@ function guestBeat() {
 	if (Date.now() - p2p.lastSeen > DEAD_AFTER) leaveRoom("방장과 연결이 끊김");
 }
 
+/* ---------- Firebase Realtime Database ----------
+   rooms/방코드/meta  { v: 버전 }
+   rooms/방코드/cells { 칸번호: "색 번호" }  바뀐 칸만 오감
+   rooms/방코드/users { id: true }           접속자 수. 연결이 끊기면 Firebase 가 지움 (onDisconnect)
+   방장 PC 와 상관없이 그림이 서버에 있어서, 방을 만든 사람이 나가도 방은 유지됨 */
+var fire = { db: null, room: null, me: null, stops: [], busy: false };
+
+function loadFire(done, fail) {
+	if (fire.db) return done();
+	var files = ["firebase-app-compat.js", "firebase-database-compat.js"];
+	(function next(n) {
+		if (n === files.length) {
+			if (!firebase.apps.length) firebase.initializeApp({ databaseURL: FIREBASE_URL });
+			fire.db = firebase.database();
+			return done();
+		}
+		var s = document.createElement("script");
+		s.src = "https://www.gstatic.com/firebasejs/10.14.1/" + files[n];
+		s.onload = function () { next(n + 1); };
+		s.onerror = function () { fail("Firebase 를 불러오지 못했어요 (www.gstatic.com 연결 확인)"); };
+		document.head.appendChild(s);
+	})(0);
+}
+
+/* code 가 없으면 새 방 만들기, 있으면 그 방에 입장 */
+function fireStart(code) {
+	if (net.mode || fire.busy) return;
+	fire.busy = true;
+	showDiag("");
+	var over = false;
+	var stage = "Firebase 불러오는 중";
+	setStatus(stage + "…");
+	var timer = setTimeout(function () {
+		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + ") · 이 네트워크가 막았거나 Firebase 주소가 틀렸어요");
+	}, JOIN_TIMEOUT);
+
+	function end() {
+		over = true;
+		fire.busy = false;
+		clearTimeout(timer);
+	}
+	function fail(text) {
+		if (over) return;
+		end();
+		setStatus(text);
+	}
+	function dbError(e) { fail("Firebase 오류: " + (e && (e.code || e.message))); }
+	function enter(roomCode, created) {
+		if (over) return;
+		end();
+		fireAttach(roomCode, created);
+	}
+	function create(attempt) {
+		var roomCode = makeCode();
+		fire.db.ref("rooms/" + roomCode + "/meta").transaction(function (cur) {
+			return cur === null ? { v: APP_VERSION } : undefined;
+		}, function (error, committed) {
+			if (error) return dbError(error);
+			if (committed) return enter(roomCode, true);
+			if (attempt < 3) return create(attempt + 1);
+			fail("방 만들기 실패: 빈 방 코드를 찾지 못했어요");
+		}, false);
+	}
+
+	loadFire(function () {
+		if (over) return;
+		stage = "Firebase 서버 연결 중";
+		setStatus(stage + "…");
+		if (!code) return create(0);
+		if (!/^[A-Z0-9]{5}$/.test(code)) return fail("방 코드는 5글자예요");
+		fire.db.ref("rooms/" + code + "/meta").once("value").then(function (snap) {
+			if (over) return;
+			if (!snap.exists()) return fail("방을 찾을 수 없음: " + code);
+			if (versionMismatch(snap.val().v)) {
+				fail("");
+				return showVersionMismatch(snap.val().v);
+			}
+			enter(code, false);
+		}, dbError);
+	}, fail);
+}
+
+function fireAttach(code, created) {
+	fire.room = fire.db.ref("rooms/" + code);
+	p2p.code = code;
+	net.mode = "fire";
+	net.online = true;
+	updateRoomUi();
+
+	function listen(ref, handler) {
+		var cb = ref.on("value", handler, function (e) { leaveRoom("Firebase 오류: " + (e.code || e.message)); });
+		fire.stops.push(function () { ref.off("value", cb); });
+	}
+
+	if (created) {   // 혼자 그리던 그림이 있으면 그대로 방에 올림
+		var mine = {};
+		cells.forEach(function (c, i) { if (c) mine[i] = String(COLORS.indexOf(c)); });
+		fire.room.child("cells").set(mine);
+	}
+	listen(fire.room.child("cells"), function (snap) {
+		var v = snap.val() || {};
+		for (var i = 0; i < GRID * GRID; i++) {
+			cells[i] = (i in net.pending) ? net.pending[i] : (COLORS[v[i]] || null);
+		}
+		requestRedraw();
+	});
+
+	fire.me = fire.room.child("users").push();
+	var me = fire.me;
+	listen(fire.db.ref(".info/connected"), function (snap) {
+		if (snap.val() !== true) return setStatus(roomLabel() + "연결 중…");
+		me.onDisconnect().remove().then(function () {
+			if (fire.me === me) me.set(true);
+		});
+	});
+	listen(fire.room.child("users"), function (snap) {
+		setStatus(roomLabel() + "접속 " + Math.max(snap.numChildren(), 1) + "명");
+	});
+}
+
+function firePost(message) {
+	if (!fire.room) return;
+	var ref = fire.room.child("cells");
+	if (message.type === "clear") return void ref.remove();
+	if (!message.c) return;
+	var changes = {};
+	decodeCells(message.c).forEach(function (c) {
+		changes[c[0]] = c[1] ? String(COLORS.indexOf(c[1])) : null;
+	});
+	ref.update(changes);
+}
+
+function fireLeave() {
+	fire.stops.forEach(function (stop) { stop(); });
+	fire.stops = [];
+	if (fire.me) {
+		fire.me.onDisconnect().cancel();
+		fire.me.remove();
+	}
+	fire.me = null;
+	fire.room = null;
+}
+
 /* ---------- 방 나가기 ---------- */
 /* [나가기] 버튼, 창 닫기, 연결 끊김에서 공통으로 사용. 방장이 나가면 방이 닫히고 참가자에게 알림 */
 function leaveRoom(text) {
@@ -582,6 +731,7 @@ function leaveRoom(text) {
 		clearInterval(p2p.timer);
 		p2p.timer = null;
 	}
+	if (net.mode === "fire") fireLeave();
 	if (net.mode === "host") relay({ type: "closed" });
 	if (net.mode === "guest" && p2p.conn && p2p.conn.open) {
 		try { p2p.conn.send({ type: "bye" }); } catch (e) {}
@@ -602,7 +752,7 @@ function leaveRoom(text) {
 
 /* 창을 닫거나 새로고침하면 바로 방에서 나감 (갑자기 꺼져도 위의 10초 신호 확인으로 정리됨) */
 function leaveOnExit() {
-	if (net.mode === "host" || net.mode === "guest") leaveRoom();
+	if (net.mode === "host" || net.mode === "guest" || net.mode === "fire") leaveRoom();
 }
 window.addEventListener("pagehide", leaveOnExit);
 window.addEventListener("beforeunload", leaveOnExit);
@@ -653,7 +803,7 @@ function runUpdate() {
 function updateRoomUi() {
 	var busy = !!net.mode;
 	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
-	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest") ? "" : "none";
+	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest" || net.mode === "fire") ? "" : "none";
 	if (roomUi.update && busy) roomUi.update.style.display = "none";
 }
 
