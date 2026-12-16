@@ -251,7 +251,8 @@ var SUPABASE_KEY = "sb_publishable_Lo1dSxQiUsbml0rtWrAG7g_dJd9GR-c";            
 var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
-var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호. 서로 다르면 접속 거부
+var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호 (표시용)
+var PROTOCOL = 2;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
 var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
 var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
 var p2p = { peer: null, conns: [], conn: null, code: "", timer: null, lastSeen: 0 };
@@ -458,7 +459,7 @@ function onGuest(conn) {
 		}
 		if (!m || m.type !== "hello") return;
 		if (versionMismatch(m.version)) {
-			conn.send({ type: "badversion", version: APP_VERSION });
+			conn.send({ type: "badversion", version: PROTOCOL });
 			setTimeout(function () { conn.close(); }, 500);
 			return;
 		}
@@ -564,7 +565,7 @@ function joinRoom(code) {
 		watchIce(conn.peerConnection);
 		conn.on("open", function () {
 			goStage(3);
-			conn.send({ type: "hello", version: APP_VERSION });
+			conn.send({ type: "hello", version: PROTOCOL });
 		});
 		conn.on("data", function (m) {
 			p2p.lastSeen = Date.now();
@@ -817,7 +818,7 @@ function startHostPeer() {
 	peer.on("open", function (id) {
 		if (supa.peer !== peer) return;
 		supa.peerId = id;
-		supa.who.track({ host: true, peer: id });
+		supa.who.track({ host: true, peer: id, proto: PROTOCOL });
 	});
 	peer.on("disconnected", function () {
 		if (supa.peer === peer && !peer.destroyed) peer.reconnect();
@@ -939,7 +940,7 @@ function supaStart(code, asHost) {
 	function create(attempt) {
 		var roomCode = makeCode();
 		var mine = encodeSnapshot();   // 혼자 그리던 그림이 있으면 그대로 방에 올림
-		return supaCall("paint_create", { p_code: roomCode, p_v: APP_VERSION, p_cells: mine }).then(function (ok) {
+		return supaCall("paint_create", { p_code: roomCode, p_v: String(PROTOCOL), p_cells: mine }).then(function (ok) {
 			if (ok) return { code: roomCode, room: { rev: 0, cells: mine } };
 			if (attempt < 3) return create(attempt + 1);
 			throw new Error("빈 방 코드를 찾지 못했어요");
@@ -949,9 +950,6 @@ function supaStart(code, asHost) {
 		return supaCall("paint_get", { p_code: code }).then(function (room) {
 			if (!room) {
 				fail("방을 찾을 수 없음: " + code);
-			} else if (versionMismatch(room.v)) {
-				fail("");
-				showVersionMismatch(room.v);
 			} else {
 				return { code: code, room: room };
 			}
@@ -977,13 +975,21 @@ function supaStart(code, asHost) {
 				updateRoomUi();
 				supaLoadCells(found.room);
 				subscribeData(found.code);
-				channel.track(asHost ? { host: true } : { p2p: false });
+				channel.track(asHost ? { host: true, proto: PROTOCOL } : { p2p: false });
 				if (asHost) startHostPeer();
 				supa.beat = setInterval(supaBeat, P2P_BEAT);
 			}
 			channel.on("presence", { event: "sync" }, function () {
 				var host = hostMeta(channel);
-				if (!over && !asHost && host) enter();
+				if (!over && !asHost && host) {
+					// 방장이 지금 쓰는 형식과 비교 (방을 만들 때의 버전이 아님)
+					if (versionMismatch(host.proto)) {
+						fail("");
+						showVersionMismatch(host.proto);
+					} else {
+						enter();
+					}
+				}
 				if (supa.who !== channel) return;
 				if (asHost) {
 					var state = channel.presenceState(), relay = 0, guests = 0;
@@ -1009,7 +1015,7 @@ function supaStart(code, asHost) {
 			channel.subscribe(function (status) {
 				if (status === "SUBSCRIBED") {
 					if (supa.who === channel) {   // 끊겼다가 다시 붙음
-						channel.track(asHost ? { host: true, peer: supa.peerId } : { p2p: !!supa.direct });
+						channel.track(asHost ? { host: true, peer: supa.peerId, proto: PROTOCOL } : { p2p: !!supa.direct });
 					} else if (!over && asHost) {
 						enter();
 					} else if (!over && !hostTimer) {
@@ -1095,12 +1101,11 @@ window.addEventListener("beforeunload", leaveOnExit);
 
 /* ---------- 버전 확인·업데이트 ---------- */
 function versionMismatch(other) {
-	return APP_VERSION !== "dev" && other !== "dev" && other !== APP_VERSION;
+	return other !== PROTOCOL;
 }
 
-function showVersionMismatch(hostVersion) {
-	setStatus("버전이 달라 접속 못 함 (내 " + APP_VERSION + " / 방장 " + hostVersion + ")");
-	if (roomUi.update) roomUi.update.style.display = APP_VERSION === "dev" ? "none" : "";
+function showVersionMismatch(other) {
+	setStatus("버전이 달라 접속 못 함 (형식 내 " + PROTOCOL + " / 방장 " + (other || 1) + ") · 실행기를 다시 켜면 업데이트");
 }
 
 /* 실행기(launcher.py)로 열었을 때만 있음. 없으면 APP_VERSION 은 dev */
@@ -1122,33 +1127,12 @@ function autoRoom() {
 	} else if (SUPABASE_URL && host.length === 5) {
 		supaStart(host, true);
 	} else if (params.get("join")) {
-		roomUi.input.value = params.get("join").toUpperCase();
-		joinRoom(roomUi.input.value);
+		joinRoom(params.get("join").toUpperCase());
 	}
-}
-
-function runUpdate() {
-	setStatus("업데이트 받는 중…");
-	fetch("/launcher/update", { method: "POST" }).then(function (r) { return r.json(); }).then(function (r) {
-		if (r.ok) {
-			setStatus("업데이트 완료, 새로고침…");
-			setTimeout(function () { location.reload(); }, 800);
-		} else {
-			setStatus("업데이트 실패: " + r.message);
-		}
-	}).catch(function () { setStatus("업데이트 실패 (실행기로 연 화면이 아님)"); });
 }
 
 function updateRoomUi() {
-	var busy = !!net.mode;
-	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
 	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest" || net.mode === "supa") ? "" : "none";
-	if (roomUi.update && busy) roomUi.update.style.display = "none";
-	if (roomUi.mine) {
-		var mine = SUPABASE_URL ? myRoom() : "";
-		roomUi.mine.lastChild.textContent = "내 방 " + mine;
-		roomUi.mine.style.display = mine && !busy ? "" : "none";
-	}
 }
 
 /* 주소에 ?server= 가 있을 때만 파이썬 서버에 접속. 값이 . 이면 이 페이지를 연 서버 */
@@ -1331,24 +1315,6 @@ function createToolbar() {
 function createRoomBar() {
 	var bar = document.getElementById("roombar");
 
-	roomUi.host = makeButton("방 만들기", "primary", "plus");
-	roomUi.host.onclick = function () { hostRoom(); };
-	bar.appendChild(roomUi.host);
-
-	roomUi.mine = makeButton("", "", "folder");
-	roomUi.mine.onclick = function () { supaStart(myRoom(), true); };
-	bar.appendChild(roomUi.mine);
-
-	roomUi.input = document.createElement("input");
-	roomUi.input.placeholder = "방 코드";
-	roomUi.input.maxLength = 5;
-	roomUi.input.onkeydown = function (e) { if (e.key === "Enter") joinRoom(roomUi.input.value); };
-	bar.appendChild(roomUi.input);
-
-	roomUi.join = makeButton("입장", "primary", "enter");
-	roomUi.join.onclick = function () { joinRoom(roomUi.input.value); };
-	bar.appendChild(roomUi.join);
-
 	roomUi.leave = makeButton("나가기", "dashed", "exit");
 	roomUi.leave.style.display = "none";
 	roomUi.leave.onclick = function () { leaveRoom(); };
@@ -1358,11 +1324,6 @@ function createRoomBar() {
 	net.status.className = "status";
 	net.status.textContent = "접속 중…";
 	bar.appendChild(net.status);
-
-	roomUi.update = makeButton("업데이트", "outline", "refresh");
-	roomUi.update.style.display = "none";
-	roomUi.update.onclick = runUpdate;
-	bar.appendChild(roomUi.update);
 
 	roomUi.version = document.createElement("span");
 	roomUi.version.className = "ver";
