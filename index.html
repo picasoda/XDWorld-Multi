@@ -233,15 +233,45 @@ var roomUi = {};
 function queueSend(i, color) {
 	if (!net.online) return;
 	net.pending[i] = color;
-	// 원격 서버(무료 터널)는 요청 수가 많으면 느려지므로 더 크게 묶어서 보냄
-	if (!net.timer) net.timer = setTimeout(flushNet, (net.mode === "server" && NET_SERVER) ? 200 : 50);
+	// 첫 변경 후 0.15초 동안 바뀐 걸 한 번에 보냄. 원격 서버(무료 터널)는 요청 수가 많으면 느려지므로 더 크게 묶음
+	if (!net.timer) net.timer = setTimeout(flushNet, (net.mode === "server" && NET_SERVER) ? 200 : 150);
 }
 
 function flushNet() {
 	net.timer = null;
 	var list = Object.keys(net.pending).map(function (i) { return [Number(i), net.pending[i]]; });
 	net.pending = {};
-	if (list.length) postNet({ type: "cells", cells: list });
+	if (list.length) postNet({ c: encodeCells(list) });
+}
+
+/* 전송 형식: 색은 COLORS 번호, 지우개는 "-"
+   변경 { c: { "2": [2000, 2001], "-": [5] } } : 색별로 칸 번호를 묶음
+   전체 { s: "..2.." } : 칸마다 1글자, 빈 칸은 "." */
+function encodeCells(list) {
+	var out = {};
+	list.forEach(function (c) {
+		var k = c[1] ? String(COLORS.indexOf(c[1])) : "-";
+		(out[k] = out[k] || []).push(c[0]);
+	});
+	return out;
+}
+
+function decodeCells(groups) {
+	var list = [];
+	Object.keys(groups || {}).forEach(function (k) {
+		var color = k === "-" ? null : COLORS[k];
+		if (color === undefined || !Array.isArray(groups[k])) return;
+		groups[k].slice(0, GRID * GRID).forEach(function (i) {
+			if (i === (i | 0) && i >= 0 && i < GRID * GRID) list.push([i, color]);
+		});
+	});
+	return list;
+}
+
+function encodeSnapshot() {
+	var s = "";
+	for (var i = 0; i < GRID * GRID; i++) s += cells[i] ? COLORS.indexOf(cells[i]) : ".";
+	return s;
 }
 
 function postNet(message) {
@@ -277,13 +307,12 @@ function roomLabel() {
 
 /* 방장·서버가 보낸 메시지를 내 화면에 반영 */
 function onNetMessage(m) {
-	if (m.type === "snapshot") {
-		cells.fill(null);
-		Object.keys(m.cells).forEach(function (i) { cells[i] = m.cells[i]; });
+	if (typeof m.s === "string") {
+		for (var k = 0; k < GRID * GRID; k++) cells[k] = COLORS[m.s.charAt(k)] || null;
 		// 아직 안 보낸 내 변경은 다시 덮어씀
 		Object.keys(net.pending).forEach(function (i) { cells[i] = net.pending[i]; });
-	} else if (m.type === "cells") {
-		m.cells.forEach(function (c) {
+	} else if (m.c) {
+		decodeCells(m.c).forEach(function (c) {
 			if (!(c[0] in net.pending)) cells[c[0]] = c[1];
 		});
 	} else if (m.type === "clear") {
@@ -309,17 +338,11 @@ function broadcastCount() {
 /* 참가자(또는 내) 변경을 받아 그림에 반영하고 모두에게 다시 보냄. 받은 값은 검사함 */
 function hostHandle(m, from) {
 	if (!m) return;
-	if (m.type === "cells" && Array.isArray(m.cells)) {
-		var changed = [];
-		m.cells.slice(0, GRID * GRID).forEach(function (c) {
-			var i = Number(c && c[0]);
-			if (!(i >= 0 && i < GRID * GRID)) return;
-			var color = c[1] ? String(c[1]).slice(0, 9) : null;
-			cells[i] = color;
-			changed.push([i, color]);
-		});
+	if (m.c) {
+		var changed = decodeCells(m.c);
 		if (!changed.length) return;
-		relay({ type: "cells", cells: changed });
+		changed.forEach(function (c) { cells[c[0]] = c[1]; });
+		relay({ c: encodeCells(changed) });
 		if (from) requestRedraw();
 	} else if (m.type === "clear") {
 		cells.fill(null);
@@ -410,9 +433,7 @@ function onGuest(conn) {
 		}
 		ready = true;
 		p2p.conns.push(conn);
-		var snapshot = {};
-		cells.forEach(function (c, i) { if (c) snapshot[i] = c; });
-		conn.send({ type: "snapshot", cells: snapshot });
+		conn.send({ s: encodeSnapshot() });
 		broadcastCount();
 	});
 	conn.on("close", function () { dropGuest(conn); });

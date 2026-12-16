@@ -29,7 +29,8 @@ MAX_CELLS = 64 * 64
 PUBLIC = ("/xdworld/", "/resource/", "/index.html")
 
 lock = threading.Lock()
-cells = {}        # 칸 번호(str) → 색
+cells = {}        # 칸 번호(int) → 색 번호(str)
+COLOR_KEYS = tuple("01234567")  # index.html 의 COLORS 순서. 지우개는 "-"
 clients = []      # 접속자별 메시지 큐
 
 
@@ -97,19 +98,21 @@ class Handler(SimpleHTTPRequestHandler):
             if message.get("type") == "clear":
                 cells.clear()
                 broadcast({"type": "clear"})
-            elif message.get("type") == "cells":
-                changed = []
-                for item in message.get("cells", [])[:MAX_CELLS]:
-                    index, color = int(item[0]), item[1]
-                    if not 0 <= index < MAX_CELLS:
+            elif isinstance(message.get("c"), dict):
+                changed = {}
+                for key, indexes in message["c"].items():
+                    if (key != "-" and key not in COLOR_KEYS) or not isinstance(indexes, list):
                         continue
-                    if color:
-                        cells[str(index)] = str(color)[:9]
-                    else:
-                        cells.pop(str(index), None)
-                    changed.append([index, cells.get(str(index))])
+                    valid = [i for i in indexes[:MAX_CELLS] if type(i) is int and 0 <= i < MAX_CELLS]
+                    for i in valid:
+                        if key == "-":
+                            cells.pop(i, None)
+                        else:
+                            cells[i] = key
+                    if valid:
+                        changed[key] = valid
                 if changed:
-                    broadcast({"type": "cells", "cells": changed})
+                    broadcast({"c": changed})
 
         self.send_response(204)
         self.end_headers()
@@ -123,7 +126,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         q = queue.Queue()
         with lock:  # 현재 그림을 보내는 동안 새 변경이 끼어들지 않게
-            q.put(json.dumps({"type": "snapshot", "cells": cells}))
+            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(MAX_CELLS))}))
             clients.append(q)
             broadcast_count()
         try:
