@@ -8,10 +8,14 @@ create table if not exists public.paint_rooms (
   rev   bigint not null default 0
 );
 
--- room name, and "host has it open" signal for the room list (host refreshes alive_at every 60s)
+-- room name
 alter table public.paint_rooms add column if not exists name text not null default '' check (length(name) <= 30);
-alter table public.paint_rooms add column if not exists alive_at timestamptz;
-alter table public.paint_rooms add column if not exists people int not null default 0;
+
+-- removed: open-room list (rooms are joined by code only)
+drop function if exists public.paint_alive(text, int, boolean);
+drop function if exists public.paint_list();
+alter table public.paint_rooms drop column if exists alive_at;
+alter table public.paint_rooms drop column if exists people;
 
 alter table public.paint_rooms enable row level security;
 revoke all on table public.paint_rooms from anon, authenticated;
@@ -36,26 +40,6 @@ language sql security definer set search_path = ''
 as $$
   select jsonb_build_object('v', v, 'cells', cells, 'rev', rev, 'name', name)
   from public.paint_rooms where code = p_code;
-$$;
-
--- host: "still open, N people" (p_open = false when the host leaves)
-create or replace function public.paint_alive(p_code text, p_people int, p_open boolean)
-returns void
-language sql security definer set search_path = ''
-as $$
-  update public.paint_rooms
-  set alive_at = case when p_open then now() end, people = greatest(0, least(p_people, 999))
-  where code = p_code;
-$$;
-
--- open rooms: host signal within the last 150 s (two missed beats)
-create or replace function public.paint_list()
-returns jsonb
-language sql security definer set search_path = ''
-as $$
-  select coalesce(jsonb_agg(jsonb_build_object('code', code, 'name', name, 'people', people) order by alive_at desc), '[]'::jsonb)
-  from (select code, name, people, alive_at from public.paint_rooms
-        where alive_at > now() - interval '150 seconds' order by alive_at desc limit 100) t;
 $$;
 
 -- applies changes ({"2":[1,2],"-":[5]}) or clears, then broadcasts them to the room
@@ -110,7 +94,5 @@ end;
 $$;
 
 grant execute on function public.paint_create(text, text, text, text) to anon, authenticated;
-grant execute on function public.paint_alive(text, int, boolean) to anon, authenticated;
-grant execute on function public.paint_list() to anon, authenticated;
 grant execute on function public.paint_get(text) to anon, authenticated;
 grant execute on function public.paint_apply(text, jsonb, boolean) to anon, authenticated;

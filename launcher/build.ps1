@@ -11,7 +11,7 @@ if (-not (Test-Path $icon)) { & (Join-Path $here "make_icon.ps1") }
 foreach ($b in @(@{ Out = "XDWorld-Multi.exe"; Define = "" }, @{ Out = "XDWorld-Multi-Setup.exe"; Define = "/define:SETUP" })) {
     $out = Join-Path $root $b.Out
     $flags = @("/nologo", "/target:winexe", "/optimize+", "/codepage:65001", "/out:$out", "/win32icon:$icon",
-        "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/r:System.Web.Extensions.dll")
+        "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll")
     if ($b.Define) { $flags += $b.Define }
     & $csc @flags (Join-Path $here "Launcher.cs")
     if ($LASTEXITCODE -ne 0) { throw "빌드 실패: $($b.Out)" }

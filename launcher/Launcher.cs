@@ -780,44 +780,9 @@ static class RoomList
     }
 }
 
-/* 참여하기 목록: Supabase 의 paint_list (방장이 150초 안에 "열려 있음" 신호를 보낸 방) */
-static class OpenRooms
-{
-    const string Url = "https://cxgukkfubxpkpdfmcoww.supabase.co/rest/v1/rpc/paint_list";
-    const string Key = "sb_publishable_Lo1dSxQiUsbml0rtWrAG7g_dJd9GR-c";   // 공개용 키 (index.html 과 같음)
-
-    public static List<RoomItem> Fetch()
-    {
-        var req = (HttpWebRequest)WebRequest.Create(Url);
-        req.Method = "POST";
-        req.ContentType = "application/json";
-        req.Headers["apikey"] = Key;
-        req.Timeout = req.ReadWriteTimeout = 8000;
-        byte[] body = Encoding.UTF8.GetBytes("{}");
-        using (Stream s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-        string json;
-        using (var res = req.GetResponse())
-        using (var reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
-            json = reader.ReadToEnd();
-
-        var list = new List<RoomItem>();
-        var rows = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<List<Dictionary<string, object>>>(json);
-        if (rows != null)
-            foreach (var row in rows)
-            {
-                string code = row.ContainsKey("code") ? row["code"] as string : null;
-                if (!RoomList.Valid(code)) continue;
-                int people = row.ContainsKey("people") && row["people"] is int ? (int)row["people"] : 0;
-                list.Add(new RoomItem { Code = code, Name = RoomList.CleanName(row.ContainsKey("name") ? row["name"] as string : ""), People = people });
-            }
-        return list;
-    }
-}
-
 class RoomItem
 {
     public string Code, Time = "", Name = "";
-    public int People;
     public string Title { get { return Name.Length > 0 ? Name : Code; } }
     public override string ToString() { return Code; }
 }
@@ -954,29 +919,34 @@ class FileServer
     }
 }
 
-/* 새로 만들기: 방 이름 정하는 창 */
-class NameDialog : Form
+/* 한 줄 입력 창: 새로 만들기(방 이름), 참여하기(방 코드) */
+class InputDialog : Form
 {
-    readonly TextBox txt = new TextBox { MaxLength = 30 };
-    public string RoomName { get { return RoomList.CleanName(txt.Text); } }
+    readonly TextBox txt = new TextBox();
+    readonly Func<string, string> clean;
+    public string Value { get { return clean(txt.Text); } }
 
-    public NameDialog()
+    public InputDialog(string title, string label, string placeholder, int maxLength, bool upper,
+                       string okText, string okIcon, Func<string, string> clean, Func<string, bool> valid)
     {
-        Ui.Setup(this, "새로 만들기", 320, 190);
+        this.clean = clean;
+        Ui.Setup(this, title, 320, 190);
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
 
-        Controls.Add(Ui.Label("방 이름", 22, 20, 10f, FontStyle.Bold, Ui.Text));
-        Ui.Placeholder(txt, "이름");
+        txt.MaxLength = maxLength;
+        if (upper) txt.CharacterCasing = CharacterCasing.Upper;
+        Controls.Add(Ui.Label(label, 22, 20, 10f, FontStyle.Bold, Ui.Text));
+        Ui.Placeholder(txt, placeholder);
         Controls.Add(Ui.Input(txt, 22, 48, 276, 44, 11f, null));
 
-        var ok = Ui.Button("만들기", 22, 120, 180, 46, RButton.Kinds.Primary, Ui.IcAdd);
+        var ok = Ui.Button(okText, 22, 120, 180, 46, RButton.Kinds.Primary, okIcon);
         ok.Font = Ui.F(11f, FontStyle.Bold);
         var cancel = Ui.Button("취소", 210, 120, 88, 46, RButton.Kinds.Outline, null);
         ok.Click += delegate
         {
-            if (RoomName.Length == 0) { txt.Focus(); return; }
+            if (!valid(Value)) { txt.Focus(); txt.SelectAll(); return; }
             DialogResult = DialogResult.OK;
         };
         cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
@@ -1000,15 +970,14 @@ class LauncherForm : Form
     readonly FileServer server = new FileServer();
     readonly bool test;
     readonly bool needUpdate;
-    readonly System.Windows.Forms.Timer joinTimer = new System.Windows.Forms.Timer { Interval = 10000 };
     string latest;
-    bool busy, fetching;
+    bool busy;
 
-    Panel pnlUpdate, pnlHome, pnlResume, pnlJoin;
-    Label lblFromTo, lblStatus, lblVersion, lblHomeStatus, lblResumeStatus, lblJoinStatus;
+    Panel pnlUpdate, pnlHome, pnlResume;
+    Label lblFromTo, lblStatus, lblVersion, lblHomeStatus, lblResumeStatus;
     Bar bar;
-    RButton btnRetry, btnSkip, btnOpen, btnRemove, btnEnter;
-    ListBox lstSaves, lstOpen;
+    RButton btnRetry, btnSkip, btnOpen, btnRemove;
+    ListBox lstSaves;
 
     public LauncherForm(AppFiles files, string latest, bool needUpdate, bool test)
     {
@@ -1025,21 +994,17 @@ class LauncherForm : Form
         pnlUpdate = new Panel { Dock = DockStyle.Fill, Visible = needUpdate };
         pnlHome = new Panel { Dock = DockStyle.Fill, Visible = !needUpdate };
         pnlResume = new Panel { Dock = DockStyle.Fill, Visible = false };
-        pnlJoin = new Panel { Dock = DockStyle.Fill, Visible = false };
         BuildUpdate();
         BuildHome();
         BuildResume();
-        BuildJoin();
-        Controls.AddRange(new Control[] { pnlUpdate, pnlHome, pnlResume, pnlJoin });
-        joinTimer.Tick += delegate { RefreshOpen(); };
+        Controls.AddRange(new Control[] { pnlUpdate, pnlHome, pnlResume });
         LoadSaves();
         RefreshVersion();
     }
 
     void Show(Panel p)
     {
-        foreach (Panel x in new[] { pnlUpdate, pnlHome, pnlResume, pnlJoin }) x.Visible = x == p;
-        joinTimer.Enabled = p == pnlJoin;
+        foreach (Panel x in new[] { pnlUpdate, pnlHome, pnlResume }) x.Visible = x == p;
     }
 
     void BuildUpdate()
@@ -1070,7 +1035,7 @@ class LauncherForm : Form
         var btnJoin = BigButton("참여하기", 268, RButton.Kinds.Soft, Ui.IcPeople);
         btnNew.Click += delegate { NewRoom(); };
         btnResume.Click += delegate { LoadSaves(); Show(pnlResume); };
-        btnJoin.Click += delegate { Show(pnlJoin); RefreshOpen(); };
+        btnJoin.Click += delegate { JoinByCode(); };
         c.AddRange(new Control[] { btnNew, btnResume, btnJoin });
 
         var btnSolo = Ui.Button("혼자", 18, 432, 74, 28, RButton.Kinds.Ghost, Ui.IcPerson);
@@ -1160,33 +1125,24 @@ class LauncherForm : Form
         pnlResume.Controls.AddRange(new Control[] { btnOpen, btnRemove, lblResumeStatus });
     }
 
-    /* 참여하기: 지금 열린 방 전부 (10초마다 새로 받음) */
-    void BuildJoin()
-    {
-        Header(pnlJoin, "참여하기");
-        var refresh = Ui.Button("", 296, 16, 40, 38, RButton.Kinds.Ghost, Ui.IcRefresh);
-        refresh.Click += delegate { RefreshOpen(); };
-        pnlJoin.Controls.Add(refresh);
-        lstOpen = MakeList(pnlJoin, 70, 272, item => item.People + "명");
-        lstOpen.SelectedIndexChanged += delegate { btnEnter.Enabled = lstOpen.SelectedItem != null; };
-        lstOpen.DoubleClick += delegate { EnterOpen(); };
-
-        btnEnter = Ui.Button("입장", 24, 354, 312, 46, RButton.Kinds.Primary, Ui.IcEnter);
-        btnEnter.Font = Ui.F(11f, FontStyle.Bold);
-        btnEnter.Enabled = false;
-        btnEnter.Click += delegate { EnterOpen(); };
-        lblJoinStatus = StatusLabel(24, 414, 312);
-        lblJoinStatus.TextAlign = ContentAlignment.MiddleCenter;
-        lblJoinStatus.ForeColor = Ui.Dim;
-        pnlJoin.Controls.AddRange(new Control[] { btnEnter, lblJoinStatus });
-    }
-
     void NewRoom()
     {
-        using (var dlg = new NameDialog())
+        using (var dlg = new InputDialog("새로 만들기", "방 이름", "이름", 30, false, "만들기", Ui.IcAdd,
+                                         RoomList.CleanName, v => v.Length > 0))
         {
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            OpenPage("?host=1&name=" + Uri.EscapeDataString(dlg.RoomName));
+            OpenPage("?host=1&name=" + Uri.EscapeDataString(dlg.Value));
+        }
+    }
+
+    /* 참여하기: 방 코드 입력 → 그 방으로 입장 (방장이 열어 둔 동안만 들어가짐) */
+    void JoinByCode()
+    {
+        using (var dlg = new InputDialog("참여하기", "방 코드", "코드", 5, true, "입장", Ui.IcEnter,
+                                         v => v.Trim().ToUpperInvariant(), RoomList.Valid))
+        {
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            OpenPage("?join=" + dlg.Value);
         }
     }
 
@@ -1220,38 +1176,6 @@ class LauncherForm : Form
         if (MessageBox.Show(this, room.Title + " 빼기", "이어하기", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
         RoomList.Remove(room.Code);
         LoadSaves();
-    }
-
-    async void RefreshOpen()
-    {
-        if (fetching) return;
-        fetching = true;
-        if (lstOpen.Items.Count == 0) lblJoinStatus.Text = "확인 중";
-        List<RoomItem> rooms = null;
-        try { rooms = await Task.Run(() => OpenRooms.Fetch()); } catch { }
-        fetching = false;
-        if (rooms == null)
-        {
-            lblJoinStatus.Text = "연결 실패";
-            return;
-        }
-        string keep = lstOpen.SelectedItem != null ? ((RoomItem)lstOpen.SelectedItem).Code : null;
-        lstOpen.BeginUpdate();
-        lstOpen.Items.Clear();
-        foreach (RoomItem r in rooms)
-        {
-            lstOpen.Items.Add(r);
-            if (r.Code == keep) lstOpen.SelectedItem = r;
-        }
-        lstOpen.EndUpdate();
-        btnEnter.Enabled = lstOpen.SelectedItem != null;
-        lblJoinStatus.Text = rooms.Count == 0 ? "없음" : "";
-    }
-
-    void EnterOpen()
-    {
-        var room = lstOpen.SelectedItem as RoomItem;
-        if (room != null) OpenPage("?join=" + room.Code);
     }
 
     void RefreshVersion()
@@ -1350,7 +1274,6 @@ class LauncherForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        joinTimer.Dispose();
         server.Stop();
         base.OnFormClosed(e);
     }
