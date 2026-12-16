@@ -582,12 +582,22 @@ function guestBeat() {
 	if (Date.now() - p2p.lastSeen > DEAD_AFTER) leaveRoom("방장과 연결이 끊김");
 }
 
-/* ---------- Supabase ----------
-   그림은 DB 의 방 1줄(4096글자 + 번호 rev)에 저장. 변경은 paint_apply 함수로 보내면 DB 가 저장하고 방 전체에 뿌림 (supabase.sql)
-   받은 rev 가 이어지지 않으면 놓친 것이므로 그림을 다시 받음. 접속자 수는 Realtime Presence
-   그림이 서버에 있어서, 방을 만든 사람이 나가도 방은 유지됨 */
-var supa = { client: null, channel: null, rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null };
+/* ---------- Supabase + P2P ----------
+   - 입장하면 기다리지 않고 Supabase 로 바로 시작하고, 뒤에서 방장과 P2P 를 시도 (방장 peer id 는 Presence 로 전달)
+   - ping 에 pong 이 오면 그 참가자만 P2P 로 갈아탐. 안 오면 Supabase 그대로. 끊기면 Supabase 로 복귀 (사람마다 따로)
+   - 방장이 중심: P2P 참가자에게는 직접 뿌리고, Supabase 참가자 것은 DB 에서 받아 P2P 쪽에 전달
+   - 세이브: 방 1줄(4096글자 + rev, supabase.sql). Supabase 참가자가 있으면 바로, 모두 P2P 면 3초에 한 번 저장
+   채널 2개: paint-who:코드 = 접속자·방장 확인(Presence), paint:코드 = 그림 변경 (P2P 참가자는 구독을 끊음) */
+var supa = {
+	client: null, who: null, data: null, removing: Promise.resolve(), host: false,
+	rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null, beat: null,
+	peer: null, peerId: "", links: [],           // 방장: P2P 로 붙은 참가자들
+	direct: null, tried: "", lastSeen: 0,        // 참가자: 방장과의 P2P 연결
+	unsaved: {}, saveTimer: null, relayGuests: 0 // 방장: 아직 DB 에 안 쓴 변경
+};
 var HOST_WAIT = 5000;   // 입장할 때 방장을 기다리는 시간, 방장이 사라진 뒤 방을 닫기까지의 시간(ms). 방장 새로고침은 견디게
+var SAVE_SLOW = 3000;   // 참가자가 모두 P2P 일 때 저장 간격(ms)
+var P2P_BEAT = 2000;    // P2P 생존 확인 간격(ms). DEAD_AFTER 동안 답이 없으면 끊긴 것
 var MY_ROOM_KEY = "xdmulti-my-room";   // 내가 만든 방 코드 (이 브라우저에 저장)
 
 function myRoom() {
@@ -599,11 +609,12 @@ function rememberRoom(code) {
 	history.replaceState(null, "", "?host=" + code);   // 새로고침하면 새 방이 아니라 이 방을 다시 열게
 }
 
-function hostPresent(channel) {
-	var state = channel.presenceState();
-	return Object.keys(state).some(function (k) {
-		return state[k].some(function (p) { return p.host; });
+function hostMeta(channel) {
+	var state = channel.presenceState(), found = null;
+	Object.keys(state).forEach(function (k) {
+		state[k].forEach(function (p) { if (p.host && (!found || p.peer)) found = p; });
 	});
+	return found;
 }
 
 function loadSupa(done, fail) {
@@ -625,9 +636,24 @@ function supaCall(name, args) {
 	});
 }
 
+function supaStatus() {
+	if (net.mode !== "supa" || !supa.who) return;
+	var n = Math.max(Object.keys(supa.who.presenceState()).length, 1);
+	var how = supa.host ? (supa.links.length ? " · 직접 " + supa.links.length + "명" : "") : (supa.direct ? " · 직접 연결" : " · 중계");
+	setStatus(roomLabel() + "접속 " + n + "명" + how);
+}
+
+function linkSend(message) {
+	supa.links.forEach(function (c) { if (c.open) c.send(message); });
+}
+
 function supaLoadCells(room) {
 	supa.rev = room.rev;
 	onNetMessage({ s: room.cells });
+	if (supa.host) {
+		Object.keys(supa.unsaved).forEach(function (i) { cells[i] = supa.unsaved[i]; });
+		linkSend({ s: encodeSnapshot() });
+	}
 }
 
 function supaResync() {
@@ -638,7 +664,7 @@ function supaResync() {
 	supa.syncing = true;
 	var code = p2p.code;
 	supaCall("paint_get", { p_code: code }).then(function (room) {
-		if (net.mode === "supa" && p2p.code === code && room && room.rev >= supa.rev) supaLoadCells(room);
+		if (net.mode === "supa" && !supa.direct && p2p.code === code && room && room.rev >= supa.rev) supaLoadCells(room);
 	}).catch(function () {}).then(function () {
 		supa.syncing = false;
 		if (supa.again) {
@@ -646,6 +672,202 @@ function supaResync() {
 			if (net.mode === "supa") supaResync();
 		}
 	});
+}
+
+function subscribeData(code) {
+	// 같은 이름의 채널을 끊는 중이면 끝난 뒤에 다시 만듦
+	supa.removing.then(function () {
+		if (net.mode !== "supa" || p2p.code !== code || supa.data || supa.direct) return;
+		var ch = supa.client.channel("paint:" + code);
+		supa.data = ch;
+		ch.on("broadcast", { event: "paint" }, function (msg) {
+			if (supa.data !== ch) return;
+			var m = msg.payload || msg;
+			if (m.rev <= supa.rev) return;
+			if (m.rev !== supa.rev + 1) return supaResync();
+			supa.rev = m.rev;
+			if (m.clear) {
+				onNetMessage({ type: "clear" });
+				if (supa.host) linkSend({ type: "clear" });
+				return;
+			}
+			var list = decodeCells(m.c);
+			if (supa.host) {
+				list = list.filter(function (c) { return !(c[0] in supa.unsaved) && !(c[0] in net.pending); });
+				if (list.length) linkSend({ c: encodeCells(list) });
+			}
+			onNetMessage({ c: encodeCells(list) });
+		});
+		ch.subscribe(function (status) {
+			if (supa.data !== ch) return;
+			if (status === "SUBSCRIBED") supaResync();   // 구독 전이나 끊긴 사이에 바뀐 것
+			else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setStatus(roomLabel() + "연결 끊김, 재접속 중…");
+		});
+	});
+}
+
+function unsubscribeData() {
+	var ch = supa.data;
+	supa.data = null;
+	if (ch) supa.removing = supa.client.removeChannel(ch).catch(function () {});
+}
+
+function applyArgs(changes, clear) {
+	return { p_code: p2p.code, p_changes: changes, p_clear: clear };
+}
+
+function queueApply(args, onFail) {
+	// 보낸 순서대로 저장되게 하나씩 보냄
+	supa.queue = supa.queue.then(function () {
+		return supaCall("paint_apply", args);
+	}).catch(function (e) {
+		if (net.mode !== "supa" || p2p.code !== args.p_code) return;
+		setStatus(roomLabel() + "저장 실패: " + (e.message || e.code));
+		if (onFail) onFail();
+	});
+}
+
+function unsavedList() {
+	return Object.keys(supa.unsaved).map(function (i) { return [Number(i), supa.unsaved[i]]; });
+}
+
+function saveNow() {
+	clearTimeout(supa.saveTimer);
+	supa.saveTimer = null;
+	var list = unsavedList();
+	if (!list.length) return;
+	supa.unsaved = {};
+	queueApply(applyArgs(encodeCells(list), false), function () {
+		list.forEach(function (c) { if (!(c[0] in supa.unsaved)) supa.unsaved[c[0]] = c[1]; });
+		scheduleSave();
+	});
+}
+
+function scheduleSave() {
+	if (supa.relayGuests > 0) return saveNow();
+	if (!supa.saveTimer) supa.saveTimer = setTimeout(saveNow, SAVE_SLOW);
+}
+
+/* 방장: 내 변경 또는 P2P 참가자의 변경 */
+function hostApply(message) {
+	if (message.type === "clear") {
+		cells.fill(null);
+		supa.unsaved = {};
+		linkSend({ type: "clear" });
+		queueApply(applyArgs(null, true));
+	} else if (message.c) {
+		var list = decodeCells(message.c);
+		if (!list.length) return;
+		list.forEach(function (c) {
+			cells[c[0]] = c[1];
+			supa.unsaved[c[0]] = c[1];
+		});
+		linkSend({ c: encodeCells(list) });
+		scheduleSave();
+	}
+	requestRedraw();
+}
+
+function supaPost(message) {
+	if (!message.c && message.type !== "clear") return;
+	if (supa.host) hostApply(message);
+	else if (supa.direct && supa.direct.open) supa.direct.send(message);
+	else queueApply(applyArgs(message.c || null, message.type === "clear"), supaResync);
+}
+
+/* 방장: P2P 접속을 받을 준비. 안 되면 조용히 Supabase 만 씀 */
+function startHostPeer() {
+	if (typeof Peer === "undefined") return;
+	var peer = new Peer();
+	supa.peer = peer;
+	peer.on("open", function (id) {
+		if (supa.peer !== peer) return;
+		supa.peerId = id;
+		supa.who.track({ host: true, peer: id });
+	});
+	peer.on("disconnected", function () {
+		if (supa.peer === peer && !peer.destroyed) peer.reconnect();
+	});
+	peer.on("error", function () {});
+	peer.on("connection", function (conn) {
+		conn.on("data", function (m) {
+			if (supa.peer !== peer || !m) return;
+			conn.lastSeen = Date.now();
+			if (m.type === "ping") {
+				if (supa.links.indexOf(conn) < 0) {
+					supa.links.push(conn);
+					conn.send({ type: "pong", s: encodeSnapshot() });
+					supaStatus();
+				} else {
+					conn.send({ type: "pong" });
+				}
+			} else if (supa.links.indexOf(conn) >= 0) {
+				hostApply(m);
+			}
+		});
+		conn.on("close", function () { dropLink(conn); });
+	});
+}
+
+function dropLink(conn) {
+	var k = supa.links.indexOf(conn);
+	if (k < 0) return;
+	supa.links.splice(k, 1);
+	try { conn.close(); } catch (e) {}
+	supaStatus();
+}
+
+/* 참가자: 방장에게 P2P 시도. pong 이 와야 갈아탐 */
+function tryDirect(hostId) {
+	if (typeof Peer === "undefined") return;
+	supa.tried = hostId;
+	if (supa.peer) supa.peer.destroy();
+	var peer = new Peer();
+	supa.peer = peer;
+	peer.on("error", function () {});
+	peer.on("open", function () {
+		if (supa.peer !== peer) return;
+		var conn = peer.connect(hostId, { reliable: true });
+		conn.on("open", function () { conn.send({ type: "ping" }); });
+		conn.on("data", function (m) {
+			if (supa.peer !== peer || !m) return;
+			supa.lastSeen = Date.now();
+			if (!supa.direct) {
+				if (m.type !== "pong" || typeof m.s !== "string") return;
+				supa.direct = conn;
+				unsubscribeData();
+				onNetMessage({ s: m.s });
+				supa.who.track({ p2p: true });
+				supaStatus();
+			} else if (m.type !== "pong") {
+				onNetMessage(m);
+			}
+		});
+		conn.on("close", function () {
+			if (supa.direct === conn) fallBack();
+		});
+	});
+}
+
+function fallBack() {
+	supa.direct = null;
+	var peer = supa.peer;
+	supa.peer = null;
+	if (peer) peer.destroy();
+	supa.rev = 0;
+	subscribeData(p2p.code);
+	supa.who.track({ p2p: false });
+	supaStatus();
+}
+
+function supaBeat() {
+	var now = Date.now();
+	if (supa.host) {
+		supa.links.slice().forEach(function (c) { if (now - c.lastSeen > DEAD_AFTER) dropLink(c); });
+	} else if (supa.direct) {
+		if (now - supa.lastSeen > DEAD_AFTER) return fallBack();
+		if (supa.direct.open) supa.direct.send({ type: "ping" });
+	}
 }
 
 /* code 가 없으면 새 방 만들기. 있으면 asHost 일 때 방장으로 다시 열고, 아니면 방장이 열어 둔 동안만 입장 */
@@ -708,48 +930,49 @@ function supaStart(code, asHost) {
 		(code ? find() : create(0)).then(function (found) {
 			if (over || !found) return;
 			step("실시간 연결 중");
-			channel = supa.client.channel("paint:" + found.code);
-			channel.on("broadcast", { event: "paint" }, function (msg) {
-				if (supa.channel !== channel) return;
-				var m = msg.payload || msg;
-				if (m.rev <= supa.rev) return;
-				if (m.rev !== supa.rev + 1) return supaResync();
-				supa.rev = m.rev;
-				onNetMessage(m.clear ? { type: "clear" } : { c: m.c });
-			});
+			channel = supa.client.channel("paint-who:" + found.code);
+
 			function enter() {
 				end();
-				supa.channel = channel;
+				supa.who = channel;
+				supa.host = !!asHost;
 				p2p.code = found.code;
 				net.mode = "supa";
 				net.online = true;
 				if (asHost) rememberRoom(found.code);
 				updateRoomUi();
 				supaLoadCells(found.room);
-				channel.track({ host: !!asHost });
-				supaResync();   // 구독 전에 바뀐 것
+				subscribeData(found.code);
+				channel.track(asHost ? { host: true } : { p2p: false });
+				if (asHost) startHostPeer();
+				supa.beat = setInterval(supaBeat, P2P_BEAT);
 			}
 			channel.on("presence", { event: "sync" }, function () {
-				if (!over && !asHost && hostPresent(channel)) enter();
-				if (supa.channel !== channel) return;
-				if (!asHost) {
-					if (hostPresent(channel)) {
-						clearTimeout(supa.awayTimer);
-						supa.awayTimer = null;
-					} else if (!supa.awayTimer) {
-						supa.awayTimer = setTimeout(function () {
-							if (supa.channel === channel) leaveRoom("방장이 방을 닫았어요");
-						}, HOST_WAIT);
-					}
+				var host = hostMeta(channel);
+				if (!over && !asHost && host) enter();
+				if (supa.who !== channel) return;
+				if (asHost) {
+					var state = channel.presenceState(), relay = 0;
+					Object.keys(state).forEach(function (k) {
+						if (state[k].some(function (p) { return !p.host && !p.p2p; })) relay++;
+					});
+					supa.relayGuests = relay;
+					if (relay) saveNow();
+				} else if (host) {
+					clearTimeout(supa.awayTimer);
+					supa.awayTimer = null;
+					if (host.peer && !supa.direct && host.peer !== supa.tried) tryDirect(host.peer);
+				} else if (!supa.awayTimer) {
+					supa.awayTimer = setTimeout(function () {
+						if (supa.who === channel) leaveRoom("방장이 방을 닫았어요");
+					}, HOST_WAIT);
 				}
-				var n = Object.keys(channel.presenceState()).length;
-				setStatus(roomLabel() + "접속 " + Math.max(n, 1) + "명");
+				supaStatus();
 			});
 			channel.subscribe(function (status) {
 				if (status === "SUBSCRIBED") {
-					if (supa.channel === channel) {   // 끊겼다가 다시 붙음
-						channel.track({ host: !!asHost });
-						supaResync();
+					if (supa.who === channel) {   // 끊겼다가 다시 붙음
+						channel.track(asHost ? { host: true, peer: supa.peerId } : { p2p: !!supa.direct });
 					} else if (!over && asHost) {
 						enter();
 					} else if (!over && !hostTimer) {
@@ -759,33 +982,45 @@ function supaStart(code, asHost) {
 						}, HOST_WAIT);
 					}
 				} else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-					if (supa.channel === channel) setStatus(roomLabel() + "연결 끊김, 재접속 중…");
+					if (supa.who === channel) setStatus(roomLabel() + "연결 끊김, 재접속 중…");
 				}
 			});
 		}).catch(dbError);
 	}, fail);
 }
 
-function supaPost(message) {
-	var args = { p_code: p2p.code, p_changes: message.c || null, p_clear: message.type === "clear" };
-	if (!args.p_changes && !args.p_clear) return;
-	// 보낸 순서대로 저장되게 하나씩 보냄
-	supa.queue = supa.queue.then(function () {
-		return supaCall("paint_apply", args);
-	}).catch(function (e) {
-		if (net.mode !== "supa") return;
-		setStatus(roomLabel() + "저장 실패: " + (e.message || e.code));
-		supaResync();
-	});
+/* 방장이 창을 닫거나 나갈 때: 아직 안 쓴 그림을 저장 (keepalive 라 창이 닫혀도 전송됨) */
+function saveOnLeave() {
+	Object.keys(net.pending).forEach(function (i) { supa.unsaved[i] = net.pending[i]; });
+	var list = unsavedList();
+	supa.unsaved = {};
+	if (!list.length) return;
+	fetch(SUPABASE_URL + "/rest/v1/rpc/paint_apply", {
+		method: "POST",
+		keepalive: true,
+		headers: { "apikey": SUPABASE_KEY, "Content-Type": "application/json" },
+		body: JSON.stringify(applyArgs(encodeCells(list), false))
+	}).catch(function () {});
 }
 
 function supaLeave() {
-	var channel = supa.channel;
-	supa.channel = null;
-	supa.rev = 0;
+	if (supa.host) saveOnLeave();
 	clearTimeout(supa.awayTimer);
-	supa.awayTimer = null;
-	if (channel) supa.client.removeChannel(channel);
+	clearTimeout(supa.saveTimer);
+	clearInterval(supa.beat);
+	supa.awayTimer = supa.saveTimer = supa.beat = null;
+	var who = supa.who, peer = supa.peer;
+	supa.who = null;
+	supa.peer = null;
+	supa.direct = null;
+	supa.links = [];
+	supa.peerId = supa.tried = "";
+	supa.host = false;
+	supa.rev = supa.relayGuests = 0;
+	supa.unsaved = {};
+	if (peer) peer.destroy();
+	unsubscribeData();
+	if (who) supa.client.removeChannel(who);
 }
 
 /* ---------- 방 나가기 ---------- */
