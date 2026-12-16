@@ -532,8 +532,7 @@ function joinRoom(code) {
 
 	function fail(title, detail) {
 		if (!cleanup()) return;
-		setStatus(title + " · " + stage + "/3 단계(" + STAGES[stage] + ") · " + (detail || verdict()));
-		showDiag(report());
+		exitPage();
 	}
 
 	progress();
@@ -929,7 +928,7 @@ function supaStart(code, asHost) {
 		if (over) return;
 		end();
 		if (channel) supa.client.removeChannel(channel);
-		setStatus(text);
+		if (text) exitPage();
 	}
 	function dbError(e) { fail("Supabase 오류: " + (e && (e.message || e.code) || e)); }
 	function step(text) {
@@ -1089,7 +1088,20 @@ function leaveRoom(text) {
 	net.online = false;
 	net.pending = {};
 	updateRoomUi();
-	setStatus(text || "방 나감");
+	if (text) exitPage();
+}
+
+/* 페이지 = 방 화면. 방이 끝나면(나가기, 방장이 닫음, 접속 실패) 탭을 닫음
+   실행기가 연 탭은 기록이 1개라 스크립트로 닫을 수 있음. 안 닫히면 빈 화면 */
+function exitPage() {
+	window.close();
+	setTimeout(function () {
+		document.body.innerHTML = "";
+		var p = document.createElement("div");
+		p.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font:15px 'Malgun Gothic',sans-serif;color:#6e7787;background:#fff";
+		p.textContent = "방 나감";
+		document.body.appendChild(p);
+	}, 300);
 }
 
 /* 창을 닫거나 새로고침하면 바로 방에서 나감 (갑자기 꺼져도 위의 10초 신호 확인으로 정리됨) */
@@ -1105,7 +1117,7 @@ function versionMismatch(other) {
 }
 
 function showVersionMismatch(other) {
-	setStatus("버전이 달라 접속 못 함 (형식 내 " + PROTOCOL + " / 방장 " + (other || 1) + ") · 실행기를 다시 켜면 업데이트");
+	exitPage();
 }
 
 /* 실행기(launcher.py)로 열었을 때만 있음. 없으면 APP_VERSION 은 dev */
@@ -1319,8 +1331,7 @@ function createRoomBar() {
 	roomUi.leave.style.display = "none";
 	roomUi.leave.onclick = function () {
 		leaveRoom();
-		// 실행기가 연 탭은 기록이 1개라 스크립트로 닫을 수 있음 (Chrome·Edge). 안 닫히면 혼자 그리기로 남음
-		window.close();
+		exitPage();
 	};
 	bar.appendChild(roomUi.leave);
 
