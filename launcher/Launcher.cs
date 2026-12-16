@@ -1136,8 +1136,7 @@ class LauncherForm : Form
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
             TextRenderer.DrawText(g, item.Title, titleFont, new Rectangle(r.X + 14, r.Y + 7, 190, 20), Ui.Text, flags);
             TextRenderer.DrawText(g, item.Code, smallFont, new Rectangle(r.X + 14, r.Y + 28, 190, 16), Ui.Dim, flags);
-            TextRenderer.DrawText(g, right(item), rightFont, new Rectangle(r.Right - 104, r.Y, 92, r.Height), Ui.Dim,
-                                  flags | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, right(item), rightFont, new Rectangle(r.Right - 104, r.Y + 16, 92, 20), Ui.Dim, flags | TextFormatFlags.Right);
         };
         box.Controls.Add(list);
         parent.Controls.Add(box);
