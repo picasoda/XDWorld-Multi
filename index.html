@@ -1089,7 +1089,7 @@ function leaveRoom(text) {
 	net.online = false;
 	net.pending = {};
 	updateRoomUi();
-	setStatus(text || "방에서 나왔어요 · 방 만들기 또는 방 코드 입력");
+	setStatus(text || "방 나감");
 }
 
 /* 창을 닫거나 새로고침하면 바로 방에서 나감 (갑자기 꺼져도 위의 10초 신호 확인으로 정리됨) */
@@ -1317,7 +1317,11 @@ function createRoomBar() {
 
 	roomUi.leave = makeButton("나가기", "dashed", "exit");
 	roomUi.leave.style.display = "none";
-	roomUi.leave.onclick = function () { leaveRoom(); };
+	roomUi.leave.onclick = function () {
+		leaveRoom();
+		// 실행기가 연 탭은 기록이 1개라 스크립트로 닫을 수 있음 (Chrome·Edge). 안 닫히면 혼자 그리기로 남음
+		window.close();
+	};
 	bar.appendChild(roomUi.leave);
 
 	net.status = document.createElement("span");
