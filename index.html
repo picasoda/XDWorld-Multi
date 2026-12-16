@@ -332,7 +332,7 @@ function setStatus(text) {
 function roomLabel() {
 	if (net.mode === "host") return "방 코드 " + p2p.code + " · ";
 	if (net.mode === "guest") return "방 " + p2p.code + " · ";
-	if (net.mode === "supa") return "방 코드 " + p2p.code + " · ";
+	if (net.mode === "supa") return (supa.name || p2p.code) + " · ";
 	return "";
 }
 
@@ -619,10 +619,12 @@ var supa = {
 	rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null, beat: null,
 	peer: null, peerId: "", links: [],           // 방장: P2P 로 붙은 참가자들
 	direct: null, tried: "", lastSeen: 0,        // 참가자: 방장과의 P2P 연결
-	unsaved: {}, saveTimer: null, relayGuests: 0, guests: 0 // 방장: 아직 DB 에 안 쓴 변경, 참가자 수
+	unsaved: {}, saveTimer: null, relayGuests: 0, guests: 0, // 방장: 아직 DB 에 안 쓴 변경, 참가자 수
+	name: "", newName: "", alive: null, people: 0  // 방 이름, 새 방 이름(?name=), 방장: 열림 신호 타이머, 마지막으로 알린 인원
 };
 var HOST_WAIT = 5000;   // 입장할 때 방장을 기다리는 시간, 방장이 사라진 뒤 방을 닫기까지의 시간(ms). 방장 새로고침은 견디게
 var SAVE_SLOW = 3000;   // 참가자가 모두 P2P 일 때 저장 간격(ms)
+var ALIVE_BEAT = 60000;  // 방장이 "방 열려 있음"을 알리는 간격(ms). 실행기 참여하기 목록은 150초 안에 신호가 온 방만 보여 줌
 var P2P_BEAT = 2000;    // P2P 생존 확인 간격(ms). DEAD_AFTER 동안 답이 없으면 끊긴 것
 var MY_ROOM_KEY = "xdmulti-my-room";   // 내가 만든 방 코드 (이 브라우저에 저장)
 
@@ -633,7 +635,7 @@ function myRoom() {
 function rememberRoom(code) {
 	try { localStorage.setItem(MY_ROOM_KEY, code); } catch (e) {}
 	history.replaceState(null, "", "?host=" + code);   // 새로고침하면 새 방이 아니라 이 방을 다시 열게
-	fetch("/launcher/room?code=" + code, { method: "POST" }).catch(function () {});   // 실행기의 내 방 목록에 올림
+	fetch("/launcher/room?code=" + code + "&name=" + encodeURIComponent(supa.name), { method: "POST" }).catch(function () {});   // 실행기의 이어하기 목록에 올림
 }
 
 function hostMeta(channel) {
@@ -939,8 +941,8 @@ function supaStart(code, asHost) {
 	function create(attempt) {
 		var roomCode = makeCode();
 		var mine = encodeSnapshot();   // 혼자 그리던 그림이 있으면 그대로 방에 올림
-		return supaCall("paint_create", { p_code: roomCode, p_v: String(PROTOCOL), p_cells: mine }).then(function (ok) {
-			if (ok) return { code: roomCode, room: { rev: 0, cells: mine } };
+		return supaCall("paint_create", { p_code: roomCode, p_v: String(PROTOCOL), p_cells: mine, p_name: supa.newName }).then(function (ok) {
+			if (ok) return { code: roomCode, room: { rev: 0, cells: mine, name: supa.newName } };
 			if (attempt < 3) return create(attempt + 1);
 			throw new Error("빈 방 코드를 찾지 못했어요");
 		});
@@ -967,6 +969,7 @@ function supaStart(code, asHost) {
 				end();
 				supa.who = channel;
 				supa.host = !!asHost;
+				supa.name = found.room.name || "";
 				p2p.code = found.code;
 				net.mode = "supa";
 				net.online = true;
@@ -975,7 +978,11 @@ function supaStart(code, asHost) {
 				supaLoadCells(found.room);
 				subscribeData(found.code);
 				channel.track(asHost ? { host: true, proto: PROTOCOL } : { p2p: false });
-				if (asHost) startHostPeer();
+				if (asHost) {
+					startHostPeer();
+					sendAlive(true);
+					supa.alive = setInterval(function () { sendAlive(true); }, ALIVE_BEAT);
+				}
 				supa.beat = setInterval(supaBeat, P2P_BEAT);
 			}
 			channel.on("presence", { event: "sync" }, function () {
@@ -997,6 +1004,7 @@ function supaStart(code, asHost) {
 						if (state[k].some(function (p) { return !p.host && !p.p2p; })) relay++;
 					});
 					supa.guests = guests;
+					if (guests + 1 !== supa.people) sendAlive(true);   // 인원이 바뀌면 목록에도 바로
 					supa.relayGuests = relay;
 					if (relay) saveNow();
 					else if (guests) scheduleSave();   // 혼자 그린 것도 3초 안에 저장
@@ -1045,8 +1053,29 @@ function saveOnLeave() {
 	}).catch(function () {});
 }
 
+/* 방장: 실행기 참여하기 목록용 "방 열려 있음, N명" 신호. 닫을 때는 keepalive 로 바로 내림 */
+function sendAlive(open) {
+	if (!supa.host || !p2p.code) return;
+	supa.people = open ? supa.guests + 1 : 0;
+	var args = { p_code: p2p.code, p_people: supa.people, p_open: open };
+	if (open) return supaCall("paint_alive", args).catch(function () {});
+	fetch(SUPABASE_URL + "/rest/v1/rpc/paint_alive", {
+		method: "POST",
+		keepalive: true,
+		headers: { "apikey": SUPABASE_KEY, "Content-Type": "application/json" },
+		body: JSON.stringify(args)
+	}).catch(function () {});
+}
+
 function supaLeave() {
-	if (supa.host) saveOnLeave();
+	if (supa.host) {
+		saveOnLeave();
+		sendAlive(false);
+	}
+	clearInterval(supa.alive);
+	supa.alive = null;
+	supa.people = 0;
+	supa.name = "";
 	clearTimeout(supa.awayTimer);
 	clearTimeout(supa.saveTimer);
 	clearInterval(supa.beat);
@@ -1135,6 +1164,7 @@ function autoRoom() {
 	var params = new URLSearchParams(location.search);
 	var host = (params.get("host") || "").toUpperCase();
 	if (host === "1") {
+		supa.newName = (params.get("name") || "").trim().slice(0, 30);
 		hostRoom();
 	} else if (SUPABASE_URL && host.length === 5) {
 		supaStart(host, true);

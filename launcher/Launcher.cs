@@ -334,6 +334,7 @@ static class Ui
     // Segoe MDL2 Assets 글자 아이콘
     public const string IcAdd = "", IcFolder = "", IcRemove = "", IcCode = "", IcEnter = "",
                         IcPerson = "", IcDownload = "", IcPlay = "", IcRefresh = "", IcNext = "";
+    public const string IcHistory = "\uE81C", IcPeople = "\uE716", IcBack = "\uE72B";
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, string l);
 
@@ -708,15 +709,15 @@ class SetupForm : Form
 }
 #else
 
-/* 내가 만든 방 목록. 한 줄 = "코드<TAB>마지막으로 연 시간", 최근 것이 위 */
+/* 이어하기 목록 (내가 만든 방 = 세이브). 한 줄 = "코드<TAB>마지막으로 연 시간<TAB>방 이름", 최근 것이 위 */
 static class RoomList
 {
     public static string FilePath;
     static readonly object Gate = new object();
 
-    public static List<KeyValuePair<string, string>> Load()
+    public static List<RoomItem> Load()
     {
-        var list = new List<KeyValuePair<string, string>>();
+        var list = new List<RoomItem>();
         lock (Gate)
         {
             try
@@ -725,7 +726,8 @@ static class RoomList
                     foreach (string line in File.ReadAllLines(FilePath))
                     {
                         string[] a = line.Split('\t');
-                        if (a.Length == 2 && Valid(a[0])) list.Add(new KeyValuePair<string, string>(a[0], a[1]));
+                        if (a.Length >= 2 && Valid(a[0]))
+                            list.Add(new RoomItem { Code = a[0], Time = a[1], Name = a.Length > 2 ? a[2] : "" });
                     }
             }
             catch { }
@@ -738,22 +740,86 @@ static class RoomList
         return code != null && System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Z2-9]{5}$");
     }
 
-    public static void Touch(string code) { Change(code, true); }
-    public static void Remove(string code) { Change(code, false); }
+    public static string CleanName(string name)
+    {
+        name = (name ?? "").Replace("\t", " ").Replace("\r", " ").Replace("\n", " ").Trim();
+        return name.Length > 30 ? name.Substring(0, 30) : name;
+    }
 
-    static void Change(string code, bool add)
+    /* 방을 열 때마다 맨 위로. 이름이 비어 오면 전에 알던 이름을 유지 */
+    public static void Touch(string code, string name)
     {
         lock (Gate)
         {
             var list = Load();
-            list.RemoveAll(r => r.Key == code);
-            if (add) list.Insert(0, new KeyValuePair<string, string>(code, DateTime.Now.ToString("yyyy-MM-dd HH:mm")));
-            var lines = new List<string>();
-            foreach (var r in list) lines.Add(r.Key + "\t" + r.Value);
-            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-            File.WriteAllLines(FilePath, lines.ToArray());
+            RoomItem old = list.Find(r => r.Code == code);
+            list.RemoveAll(r => r.Code == code);
+            name = CleanName(name);
+            if (name.Length == 0 && old != null) name = old.Name;
+            list.Insert(0, new RoomItem { Code = code, Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm"), Name = name });
+            Save(list);
         }
     }
+
+    public static void Remove(string code)
+    {
+        lock (Gate)
+        {
+            var list = Load();
+            list.RemoveAll(r => r.Code == code);
+            Save(list);
+        }
+    }
+
+    static void Save(List<RoomItem> list)
+    {
+        var lines = new List<string>();
+        foreach (var r in list) lines.Add(r.Code + "\t" + r.Time + "\t" + r.Name);
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+        File.WriteAllLines(FilePath, lines.ToArray());
+    }
+}
+
+/* 참여하기 목록: Supabase 의 paint_list (방장이 150초 안에 "열려 있음" 신호를 보낸 방) */
+static class OpenRooms
+{
+    const string Url = "https://cxgukkfubxpkpdfmcoww.supabase.co/rest/v1/rpc/paint_list";
+    const string Key = "sb_publishable_Lo1dSxQiUsbml0rtWrAG7g_dJd9GR-c";   // 공개용 키 (index.html 과 같음)
+
+    public static List<RoomItem> Fetch()
+    {
+        var req = (HttpWebRequest)WebRequest.Create(Url);
+        req.Method = "POST";
+        req.ContentType = "application/json";
+        req.Headers["apikey"] = Key;
+        req.Timeout = req.ReadWriteTimeout = 8000;
+        byte[] body = Encoding.UTF8.GetBytes("{}");
+        using (Stream s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+        string json;
+        using (var res = req.GetResponse())
+        using (var reader = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+            json = reader.ReadToEnd();
+
+        var list = new List<RoomItem>();
+        var rows = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<List<Dictionary<string, object>>>(json);
+        if (rows != null)
+            foreach (var row in rows)
+            {
+                string code = row.ContainsKey("code") ? row["code"] as string : null;
+                if (!RoomList.Valid(code)) continue;
+                int people = row.ContainsKey("people") && row["people"] is int ? (int)row["people"] : 0;
+                list.Add(new RoomItem { Code = code, Name = RoomList.CleanName(row.ContainsKey("name") ? row["name"] as string : ""), People = people });
+            }
+        return list;
+    }
+}
+
+class RoomItem
+{
+    public string Code, Time = "", Name = "";
+    public int People;
+    public string Title { get { return Name.Length > 0 ? Name : Code; } }
+    public override string ToString() { return Code; }
 }
 
 /* 설치 폴더 파일을 내 PC 에서만 제공하는 서버 + 페이지가 쓰는 /launcher/info, /launcher/update, /launcher/room */
@@ -841,7 +907,7 @@ class FileServer
                 bool ok = RoomList.Valid(code) && origin == "http://localhost:" + Port;   // 이 실행기가 연 페이지만
                 if (ok)
                 {
-                    RoomList.Touch(code);
+                    RoomList.Touch(code, ctx.Request.QueryString["name"]);
                     RoomsChanged();
                 }
                 SendJson(ctx, "{\"ok\":" + (ok ? "true" : "false") + "}");
@@ -888,28 +954,61 @@ class FileServer
     }
 }
 
-class Room
+/* 새로 만들기: 방 이름 정하는 창 */
+class NameDialog : Form
 {
-    public string Code, Time;
-    public override string ToString() { return Code; }
+    readonly TextBox txt = new TextBox { MaxLength = 30 };
+    public string RoomName { get { return RoomList.CleanName(txt.Text); } }
+
+    public NameDialog()
+    {
+        Ui.Setup(this, "새로 만들기", 320, 190);
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+
+        Controls.Add(Ui.Label("방 이름", 22, 20, 10f, FontStyle.Bold, Ui.Text));
+        Ui.Placeholder(txt, "이름");
+        Controls.Add(Ui.Input(txt, 22, 48, 276, 44, 11f, null));
+
+        var ok = Ui.Button("만들기", 22, 120, 180, 46, RButton.Kinds.Primary, Ui.IcAdd);
+        ok.Font = Ui.F(11f, FontStyle.Bold);
+        var cancel = Ui.Button("취소", 210, 120, 88, 46, RButton.Kinds.Outline, null);
+        ok.Click += delegate
+        {
+            if (RoomName.Length == 0) { txt.Focus(); return; }
+            DialogResult = DialogResult.OK;
+        };
+        cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
+        Controls.Add(ok);
+        Controls.Add(cancel);
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        txt.Focus();
+    }
 }
 
-/* 실행기: 업데이트 화면(새 버전이 있을 때만) → 메인 화면 */
+/* 실행기: 업데이트 화면(새 버전이 있을 때만) → 첫 화면(새로 만들기 / 이어하기 / 참여하기) */
 class LauncherForm : Form
 {
     readonly AppFiles files;
     readonly FileServer server = new FileServer();
     readonly bool test;
     readonly bool needUpdate;
+    readonly System.Windows.Forms.Timer joinTimer = new System.Windows.Forms.Timer { Interval = 10000 };
     string latest;
-    bool busy;
+    bool busy, fetching;
 
-    Panel pnlUpdate, pnlMain;
-    Label lblFromTo, lblStatus, lblVersion, lblMainStatus;
+    Panel pnlUpdate, pnlHome, pnlResume, pnlJoin;
+    Label lblFromTo, lblStatus, lblVersion, lblHomeStatus, lblResumeStatus, lblJoinStatus;
     Bar bar;
-    RButton btnRetry, btnSkip, btnOpen, btnRemove;
-    ListBox lstRooms;
-    TextBox txtCode;
+    RButton btnRetry, btnSkip, btnOpen, btnRemove, btnEnter;
+    ListBox lstSaves, lstOpen;
 
     public LauncherForm(AppFiles files, string latest, bool needUpdate, bool test)
     {
@@ -920,17 +1019,27 @@ class LauncherForm : Form
         RoomList.FilePath = Path.Combine(files.Dir, "rooms.txt");
         server.Files = delegate { return this.files; };
         server.RunUpdate = delegate { return RunUpdateFromPage(); };
-        server.RoomsChanged = delegate { if (IsHandleCreated) BeginInvoke((Action)LoadRooms); };
+        server.RoomsChanged = delegate { if (IsHandleCreated) BeginInvoke((Action)LoadSaves); };
 
         Ui.Setup(this, "XDWorld-Multi", 360, 470);
         pnlUpdate = new Panel { Dock = DockStyle.Fill, Visible = needUpdate };
-        pnlMain = new Panel { Dock = DockStyle.Fill, Visible = !needUpdate };
+        pnlHome = new Panel { Dock = DockStyle.Fill, Visible = !needUpdate };
+        pnlResume = new Panel { Dock = DockStyle.Fill, Visible = false };
+        pnlJoin = new Panel { Dock = DockStyle.Fill, Visible = false };
         BuildUpdate();
-        BuildMain();
-        Controls.Add(pnlUpdate);
-        Controls.Add(pnlMain);
-        LoadRooms();
+        BuildHome();
+        BuildResume();
+        BuildJoin();
+        Controls.AddRange(new Control[] { pnlUpdate, pnlHome, pnlResume, pnlJoin });
+        joinTimer.Tick += delegate { RefreshOpen(); };
+        LoadSaves();
         RefreshVersion();
+    }
+
+    void Show(Panel p)
+    {
+        foreach (Panel x in new[] { pnlUpdate, pnlHome, pnlResume, pnlJoin }) x.Visible = x == p;
+        joinTimer.Enabled = p == pnlJoin;
     }
 
     void BuildUpdate()
@@ -948,117 +1057,207 @@ class LauncherForm : Form
         c.AddRange(new Control[] { lblFromTo, bar, lblStatus, btnRetry, btnSkip });
     }
 
-    void BuildMain()
+    /* 첫 화면: 큰 버튼 3개 */
+    void BuildHome()
     {
-        var c = pnlMain.Controls;
-        c.Add(Ui.Label("XDWorld-Multi", 22, 20, 16f, FontStyle.Bold, Ui.Text));
-        lblVersion = new Label { Bounds = new Rectangle(236, 30, 100, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Dim, Font = Ui.F(8.5f, FontStyle.Regular) };
+        var c = pnlHome.Controls;
+        c.Add(Ui.Label("XDWorld-Multi", 22, 22, 16f, FontStyle.Bold, Ui.Text));
+        lblVersion = new Label { Bounds = new Rectangle(236, 32, 100, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Dim, Font = Ui.F(8.5f, FontStyle.Regular) };
         c.Add(lblVersion);
 
-        var btnNew = Ui.Button("새 방", 24, 68, 312, 50, RButton.Kinds.Primary, Ui.IcAdd);
-        btnNew.Font = Ui.F(12f, FontStyle.Bold);
-        btnNew.Radius = 12;
-        btnNew.Click += delegate { OpenPage("?host=1"); };
-        c.Add(btnNew);
+        var btnNew = BigButton("새로 만들기", 104, RButton.Kinds.Primary, Ui.IcAdd);
+        var btnResume = BigButton("이어하기", 186, RButton.Kinds.Soft, Ui.IcHistory);
+        var btnJoin = BigButton("참여하기", 268, RButton.Kinds.Soft, Ui.IcPeople);
+        btnNew.Click += delegate { NewRoom(); };
+        btnResume.Click += delegate { LoadSaves(); Show(pnlResume); };
+        btnJoin.Click += delegate { Show(pnlJoin); RefreshOpen(); };
+        c.AddRange(new Control[] { btnNew, btnResume, btnJoin });
 
-        c.Add(Ui.Label("내 방", 24, 134, 10f, FontStyle.Bold, Ui.Text));
-        var listBox = new RoundBox { Bounds = new Rectangle(24, 160, 312, 162), Fill = Color.FromArgb(244, 247, 251), Radius = 12 };
-        lstRooms = new ListBox
+        var btnSolo = Ui.Button("혼자", 18, 432, 74, 28, RButton.Kinds.Ghost, Ui.IcPerson);
+        btnSolo.Font = Ui.F(9.5f, FontStyle.Regular);
+        btnSolo.Click += delegate { OpenPage(""); };
+        lblHomeStatus = StatusLabel(96, 436, 240);
+        c.AddRange(new Control[] { btnSolo, lblHomeStatus });
+    }
+
+    static RButton BigButton(string text, int y, RButton.Kinds kind, string icon)
+    {
+        var b = Ui.Button(text, 24, y, 312, 66, kind, icon);
+        b.Font = Ui.F(13f, FontStyle.Bold);
+        b.Radius = 14;
+        return b;
+    }
+
+    static Label StatusLabel(int x, int y, int w)
+    {
+        return new Label { Bounds = new Rectangle(x, y, w, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Bad, Font = Ui.F(9f, FontStyle.Regular), AutoEllipsis = true };
+    }
+
+    /* 목록 화면 위쪽: 뒤로 + 제목 */
+    void Header(Panel p, string title)
+    {
+        var back = Ui.Button("", 12, 16, 40, 38, RButton.Kinds.Ghost, Ui.IcBack);
+        back.Click += delegate { Show(pnlHome); };
+        p.Controls.Add(back);
+        p.Controls.Add(Ui.Label(title, 54, 20, 15f, FontStyle.Bold, Ui.Text));
+    }
+
+    /* 둥근 판 안의 목록. 한 줄 = 제목(방 이름) + 아래 작은 글씨(코드) + 오른쪽 글씨 */
+    ListBox MakeList(Panel parent, int y, int h, Func<RoomItem, string> right)
+    {
+        var box = new RoundBox { Bounds = new Rectangle(24, y, 312, h), Fill = Color.FromArgb(244, 247, 251), Radius = 12 };
+        var list = new ListBox
         {
-            Bounds = new Rectangle(6, 6, 300, 150),
+            Bounds = new Rectangle(6, 6, 300, h - 12),
             BorderStyle = BorderStyle.None,
-            BackColor = listBox.Fill,
+            BackColor = box.Fill,
             ForeColor = Ui.Text,
             DrawMode = DrawMode.OwnerDrawFixed,
-            ItemHeight = 38,
+            ItemHeight = 50,
             IntegralHeight = false
         };
-        var codeFont = Ui.F(10.5f, FontStyle.Regular);
-        var timeFont = Ui.F(9.5f, FontStyle.Regular);
-        lstRooms.DrawItem += delegate (object s, DrawItemEventArgs e)
+        var titleFont = Ui.F(10.5f, FontStyle.Bold);
+        var smallFont = Ui.F(8.5f, FontStyle.Regular);
+        var rightFont = Ui.F(9.5f, FontStyle.Regular);
+        list.DrawItem += delegate (object s, DrawItemEventArgs e)
         {
             if (e.Index < 0) return;
-            var room = (Room)lstRooms.Items[e.Index];
+            var item = (RoomItem)list.Items[e.Index];
             bool selected = (e.State & DrawItemState.Selected) != 0;
             Graphics g = e.Graphics;
-            using (var b = new SolidBrush(listBox.Fill)) g.FillRectangle(b, e.Bounds);
+            Rectangle r = e.Bounds;
+            using (var b = new SolidBrush(box.Fill)) g.FillRectangle(b, r);
             if (selected)
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (GraphicsPath p = Ui.Round(new RectangleF(e.Bounds.X, e.Bounds.Y + 2, e.Bounds.Width - 1, e.Bounds.Height - 4), 8))
+                using (GraphicsPath p = Ui.Round(new RectangleF(r.X, r.Y + 2, r.Width - 1, r.Height - 4), 9))
                 using (var b = new SolidBrush(Ui.Selected)) g.FillPath(b, p);
             }
-            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
-            TextRenderer.DrawText(g, room.Code, codeFont, new Rectangle(e.Bounds.X + 14, e.Bounds.Y, 120, e.Bounds.Height), Ui.Text, flags);
-            TextRenderer.DrawText(g, room.Time, timeFont, new Rectangle(e.Bounds.Right - 160, e.Bounds.Y, 146, e.Bounds.Height), Ui.Text, flags | TextFormatFlags.Right);
+            var flags = TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+            TextRenderer.DrawText(g, item.Title, titleFont, new Rectangle(r.X + 14, r.Y + 7, 190, 20), Ui.Text, flags);
+            TextRenderer.DrawText(g, item.Code, smallFont, new Rectangle(r.X + 14, r.Y + 28, 190, 16), Ui.Dim, flags);
+            TextRenderer.DrawText(g, right(item), rightFont, new Rectangle(r.Right - 104, r.Y, 92, r.Height), Ui.Dim,
+                                  flags | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
         };
-        lstRooms.SelectedIndexChanged += delegate { RefreshRoomButtons(); };
-        lstRooms.DoubleClick += delegate { OpenRoom(); };
-        listBox.Controls.Add(lstRooms);
-        c.Add(listBox);
-
-        btnOpen = Ui.Button("열기", 24, 332, 152, 40, RButton.Kinds.Soft, Ui.IcFolder);
-        btnRemove = Ui.Button("빼기", 184, 332, 152, 40, RButton.Kinds.Soft, Ui.IcRemove);
-        btnOpen.Click += delegate { OpenRoom(); };
-        btnRemove.Click += delegate { RemoveRoom(); };
-        c.AddRange(new Control[] { btnOpen, btnRemove });
-
-        txtCode = new TextBox { MaxLength = 5, CharacterCasing = CharacterCasing.Upper };
-        Ui.Placeholder(txtCode, "코드");
-        txtCode.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Join(); } };
-        c.Add(Ui.Input(txtCode, 24, 382, 196, 44, 11f, Ui.IcCode));
-        var btnJoin = Ui.Button("입장", 228, 382, 108, 44, RButton.Kinds.Primary, Ui.IcEnter);
-        btnJoin.Font = Ui.F(11f, FontStyle.Bold);
-        btnJoin.Click += delegate { Join(); };
-        c.Add(btnJoin);
-
-        var btnSolo = Ui.Button("혼자", 18, 434, 74, 28, RButton.Kinds.Ghost, Ui.IcPerson);
-        btnSolo.Font = Ui.F(9.5f, FontStyle.Regular);
-        btnSolo.Click += delegate { OpenPage(""); };
-        lblMainStatus = new Label { Bounds = new Rectangle(80, 442, 256, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Bad, Font = Ui.F(9f, FontStyle.Regular) };
-        c.AddRange(new Control[] { btnSolo, lblMainStatus });
+        box.Controls.Add(list);
+        parent.Controls.Add(box);
+        return list;
     }
 
-    void LoadRooms()
+    /* 이어하기: 내 세이브 → 방장으로 열기 (열려 있는 동안 참여하기 목록에 나옴) */
+    void BuildResume()
     {
-        lstRooms.BeginUpdate();
-        lstRooms.Items.Clear();
-        foreach (KeyValuePair<string, string> r in RoomList.Load())
-            lstRooms.Items.Add(new Room { Code = r.Key, Time = r.Value.Length > 5 ? r.Value.Substring(5) : r.Value });
-        lstRooms.EndUpdate();
-        RefreshRoomButtons();
+        Header(pnlResume, "이어하기");
+        lstSaves = MakeList(pnlResume, 70, 272, item => item.Time.Length > 5 ? item.Time.Substring(5) : item.Time);
+        lstSaves.SelectedIndexChanged += delegate { btnOpen.Enabled = btnRemove.Enabled = lstSaves.SelectedItem != null; };
+        lstSaves.DoubleClick += delegate { OpenSave(); };
+
+        btnOpen = Ui.Button("열기", 24, 354, 196, 46, RButton.Kinds.Primary, Ui.IcPlay);
+        btnOpen.Font = Ui.F(11f, FontStyle.Bold);
+        btnRemove = Ui.Button("빼기", 228, 354, 108, 46, RButton.Kinds.Soft, Ui.IcRemove);
+        btnOpen.Click += delegate { OpenSave(); };
+        btnRemove.Click += delegate { RemoveSave(); };
+        lblResumeStatus = StatusLabel(24, 414, 312);
+        pnlResume.Controls.AddRange(new Control[] { btnOpen, btnRemove, lblResumeStatus });
     }
 
-    void RefreshRoomButtons()
+    /* 참여하기: 지금 열린 방 전부 (10초마다 새로 받음) */
+    void BuildJoin()
     {
-        btnOpen.Enabled = btnRemove.Enabled = lstRooms.SelectedItem != null;
+        Header(pnlJoin, "참여하기");
+        var refresh = Ui.Button("", 296, 16, 40, 38, RButton.Kinds.Ghost, Ui.IcRefresh);
+        refresh.Click += delegate { RefreshOpen(); };
+        pnlJoin.Controls.Add(refresh);
+        lstOpen = MakeList(pnlJoin, 70, 272, item => item.People + "명");
+        lstOpen.SelectedIndexChanged += delegate { btnEnter.Enabled = lstOpen.SelectedItem != null; };
+        lstOpen.DoubleClick += delegate { EnterOpen(); };
+
+        btnEnter = Ui.Button("입장", 24, 354, 312, 46, RButton.Kinds.Primary, Ui.IcEnter);
+        btnEnter.Font = Ui.F(11f, FontStyle.Bold);
+        btnEnter.Enabled = false;
+        btnEnter.Click += delegate { EnterOpen(); };
+        lblJoinStatus = StatusLabel(24, 414, 312);
+        lblJoinStatus.TextAlign = ContentAlignment.MiddleCenter;
+        lblJoinStatus.ForeColor = Ui.Dim;
+        pnlJoin.Controls.AddRange(new Control[] { btnEnter, lblJoinStatus });
+    }
+
+    void NewRoom()
+    {
+        using (var dlg = new NameDialog())
+        {
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            OpenPage("?host=1&name=" + Uri.EscapeDataString(dlg.RoomName));
+        }
+    }
+
+    void LoadSaves()
+    {
+        string keep = lstSaves.SelectedItem != null ? ((RoomItem)lstSaves.SelectedItem).Code : null;
+        lstSaves.BeginUpdate();
+        lstSaves.Items.Clear();
+        foreach (RoomItem r in RoomList.Load())
+        {
+            lstSaves.Items.Add(r);
+            if (r.Code == keep) lstSaves.SelectedItem = r;
+        }
+        lstSaves.EndUpdate();
+        btnOpen.Enabled = btnRemove.Enabled = lstSaves.SelectedItem != null;
+        lblResumeStatus.ForeColor = Ui.Dim;
+        lblResumeStatus.TextAlign = ContentAlignment.MiddleCenter;
+        lblResumeStatus.Text = lstSaves.Items.Count == 0 ? "없음" : "";
+    }
+
+    void OpenSave()
+    {
+        var room = lstSaves.SelectedItem as RoomItem;
+        if (room != null) OpenPage("?host=" + room.Code);
+    }
+
+    void RemoveSave()
+    {
+        var room = lstSaves.SelectedItem as RoomItem;
+        if (room == null) return;
+        if (MessageBox.Show(this, room.Title + " 빼기", "이어하기", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
+        RoomList.Remove(room.Code);
+        LoadSaves();
+    }
+
+    async void RefreshOpen()
+    {
+        if (fetching) return;
+        fetching = true;
+        if (lstOpen.Items.Count == 0) lblJoinStatus.Text = "확인 중";
+        List<RoomItem> rooms = null;
+        try { rooms = await Task.Run(() => OpenRooms.Fetch()); } catch { }
+        fetching = false;
+        if (rooms == null)
+        {
+            lblJoinStatus.Text = "연결 실패";
+            return;
+        }
+        string keep = lstOpen.SelectedItem != null ? ((RoomItem)lstOpen.SelectedItem).Code : null;
+        lstOpen.BeginUpdate();
+        lstOpen.Items.Clear();
+        foreach (RoomItem r in rooms)
+        {
+            lstOpen.Items.Add(r);
+            if (r.Code == keep) lstOpen.SelectedItem = r;
+        }
+        lstOpen.EndUpdate();
+        btnEnter.Enabled = lstOpen.SelectedItem != null;
+        lblJoinStatus.Text = rooms.Count == 0 ? "없음" : "";
+    }
+
+    void EnterOpen()
+    {
+        var room = lstOpen.SelectedItem as RoomItem;
+        if (room != null) OpenPage("?join=" + room.Code);
     }
 
     void RefreshVersion()
     {
         lblVersion.Text = files.Installed ? "v " + files.ShortVersion() : "";
-    }
-
-    void OpenRoom()
-    {
-        var room = lstRooms.SelectedItem as Room;
-        if (room != null) OpenPage("?host=" + room.Code);
-    }
-
-    void RemoveRoom()
-    {
-        var room = lstRooms.SelectedItem as Room;
-        if (room == null) return;
-        if (MessageBox.Show(this, room.Code + " 빼기", "내 방", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-        RoomList.Remove(room.Code);
-        LoadRooms();
-    }
-
-    void Join()
-    {
-        string code = txtCode.Text.Trim().ToUpperInvariant();
-        if (code.Length == 0) { txtCode.Focus(); return; }
-        OpenPage("?join=" + Uri.EscapeDataString(code));
     }
 
     void OpenPage(string query)
@@ -1086,8 +1285,7 @@ class LauncherForm : Form
 
     void ShowUpdatePanel()
     {
-        pnlMain.Visible = false;
-        pnlUpdate.Visible = true;
+        Show(pnlUpdate);
         btnRetry.Visible = btnSkip.Visible = false;
         lblStatus.ForeColor = Ui.Dim;
         lblFromTo.Text = (files.Installed ? files.ShortVersion() : "-") + "   →   " + (latest != null ? AppFiles.Short(latest) : "최신");
@@ -1124,18 +1322,16 @@ class LauncherForm : Form
         btnSkip.Visible = files.Installed;
     }
 
-    /* 서버 켜기 → 메인 화면 */
+    /* 서버 켜기 → 첫 화면 */
     void StartMain()
     {
         RefreshVersion();
-        pnlUpdate.Visible = false;
-        pnlMain.Visible = true;
-        if (server.Port == 0 && !server.Start()) lblMainStatus.Text = "포트 사용 중";
-        else lblMainStatus.Text = "";
-        txtCode.Focus();
+        Show(pnlHome);
+        if (server.Port == 0 && !server.Start()) lblHomeStatus.Text = "포트 사용 중";
+        else lblHomeStatus.Text = "";
     }
 
-    /* 페이지의 [업데이트] 버튼 (서버 스레드에서 호출) */
+    /* 페이지가 업데이트를 요청할 때 (서버 스레드에서 호출) */
     UpdateResult RunUpdateFromPage()
     {
         if (IsHandleCreated) BeginInvoke((Action)delegate { latest = null; ShowUpdatePanel(); });
@@ -1155,6 +1351,7 @@ class LauncherForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        joinTimer.Dispose();
         server.Stop();
         base.OnFormClosed(e);
     }

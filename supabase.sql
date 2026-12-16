@@ -1,5 +1,5 @@
--- XDWorld-Multi pixel paint: run once in Supabase Dashboard > SQL Editor.
--- One row per room. Clients cannot touch the table directly, only the 3 functions below.
+-- XDWorld-Multi pixel paint: run in Supabase Dashboard > SQL Editor (safe to run again).
+-- One row per room. Clients cannot touch the table directly, only the functions below.
 
 create table if not exists public.paint_rooms (
   code  text primary key check (code ~ '^[A-Z2-9]{5}$'),
@@ -8,16 +8,22 @@ create table if not exists public.paint_rooms (
   rev   bigint not null default 0
 );
 
+-- room name, and "host has it open" signal for the room list (host refreshes alive_at every 60s)
+alter table public.paint_rooms add column if not exists name text not null default '' check (length(name) <= 30);
+alter table public.paint_rooms add column if not exists alive_at timestamptz;
+alter table public.paint_rooms add column if not exists people int not null default 0;
+
 alter table public.paint_rooms enable row level security;
 revoke all on table public.paint_rooms from anon, authenticated;
 
 -- returns false when the code is already taken
-create or replace function public.paint_create(p_code text, p_v text, p_cells text)
+drop function if exists public.paint_create(text, text, text);
+create or replace function public.paint_create(p_code text, p_v text, p_cells text, p_name text)
 returns boolean
 language plpgsql security definer set search_path = ''
 as $$
 begin
-  insert into public.paint_rooms (code, v, cells) values (p_code, p_v, p_cells)
+  insert into public.paint_rooms (code, v, cells, name) values (p_code, p_v, p_cells, left(btrim(p_name), 30))
   on conflict (code) do nothing;
   return found;
 end;
@@ -28,8 +34,28 @@ create or replace function public.paint_get(p_code text)
 returns jsonb
 language sql security definer set search_path = ''
 as $$
-  select jsonb_build_object('v', v, 'cells', cells, 'rev', rev)
+  select jsonb_build_object('v', v, 'cells', cells, 'rev', rev, 'name', name)
   from public.paint_rooms where code = p_code;
+$$;
+
+-- host: "still open, N people" (p_open = false when the host leaves)
+create or replace function public.paint_alive(p_code text, p_people int, p_open boolean)
+returns void
+language sql security definer set search_path = ''
+as $$
+  update public.paint_rooms
+  set alive_at = case when p_open then now() end, people = greatest(0, least(p_people, 999))
+  where code = p_code;
+$$;
+
+-- open rooms: host signal within the last 150 s (two missed beats)
+create or replace function public.paint_list()
+returns jsonb
+language sql security definer set search_path = ''
+as $$
+  select coalesce(jsonb_agg(jsonb_build_object('code', code, 'name', name, 'people', people) order by alive_at desc), '[]'::jsonb)
+  from (select code, name, people, alive_at from public.paint_rooms
+        where alive_at > now() - interval '150 seconds' order by alive_at desc limit 100) t;
 $$;
 
 -- applies changes ({"2":[1,2],"-":[5]}) or clears, then broadcasts them to the room
@@ -83,6 +109,8 @@ begin
 end;
 $$;
 
-grant execute on function public.paint_create(text, text, text) to anon, authenticated;
+grant execute on function public.paint_create(text, text, text, text) to anon, authenticated;
+grant execute on function public.paint_alive(text, int, boolean) to anon, authenticated;
+grant execute on function public.paint_list() to anon, authenticated;
 grant execute on function public.paint_get(text) to anon, authenticated;
 grant execute on function public.paint_apply(text, jsonb, boolean) to anon, authenticated;
