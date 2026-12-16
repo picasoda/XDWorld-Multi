@@ -221,7 +221,8 @@ function clearAll() {
    - 참가자(guest): 방 코드로 방장에 접속
    - 서버(server): ?server= 주소의 파이썬 서버 사용 (P2P 가 막힌 환경용)
    방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 칸을 동시에 칠해도 모두 같은 결과 */
-var FIREBASE_URL = "";                                 // Realtime Database 주소. 비어 있으면 PeerJS(P2P) 사용
+var SUPABASE_URL = "";                                 // Supabase 프로젝트 주소. 비어 있으면 PeerJS(P2P) 사용
+var SUPABASE_KEY = "";                                 // publishable 키 (sb_publishable_…, 공개용). secret 키는 넣지 말 것
 var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
@@ -280,8 +281,8 @@ function postNet(message) {
 		hostHandle(message, null);
 	} else if (net.mode === "guest") {
 		if (p2p.conn && p2p.conn.open) p2p.conn.send(message);
-	} else if (net.mode === "fire") {
-		firePost(message);
+	} else if (net.mode === "supa") {
+		supaPost(message);
 	} else if (net.mode === "server") {
 		fetch(NET_SERVER + "/paint/send", {
 			method: "POST",
@@ -305,7 +306,7 @@ function setStatus(text) {
 function roomLabel() {
 	if (net.mode === "host") return "방 코드 " + p2p.code + " · ";
 	if (net.mode === "guest") return "방 " + p2p.code + " · ";
-	if (net.mode === "fire") return "방 코드 " + p2p.code + " · ";
+	if (net.mode === "supa") return "방 코드 " + p2p.code + " · ";
 	return "";
 }
 
@@ -368,7 +369,7 @@ function hasPeer() {
 }
 
 function hostRoom(attempt) {
-	if (FIREBASE_URL) return fireStart(null);
+	if (SUPABASE_URL) return supaStart(null);
 	if (net.mode || !hasPeer()) return;
 	attempt = attempt || 0;
 	var code = makeCode();
@@ -447,7 +448,7 @@ function onGuest(conn) {
 /* ---------- 참가자 ---------- */
 function joinRoom(code) {
 	code = String(code || "").trim().toUpperCase();
-	if (FIREBASE_URL) return code ? fireStart(code) : undefined;
+	if (SUPABASE_URL) return code ? supaStart(code) : undefined;
 	if (net.mode || !code || !hasPeer()) return;
 	showDiag("");
 
@@ -581,147 +582,166 @@ function guestBeat() {
 	if (Date.now() - p2p.lastSeen > DEAD_AFTER) leaveRoom("방장과 연결이 끊김");
 }
 
-/* ---------- Firebase Realtime Database ----------
-   rooms/방코드/meta  { v: 버전 }
-   rooms/방코드/cells { 칸번호: "색 번호" }  바뀐 칸만 오감
-   rooms/방코드/users { id: true }           접속자 수. 연결이 끊기면 Firebase 가 지움 (onDisconnect)
-   방장 PC 와 상관없이 그림이 서버에 있어서, 방을 만든 사람이 나가도 방은 유지됨 */
-var fire = { db: null, room: null, me: null, stops: [], busy: false };
+/* ---------- Supabase ----------
+   그림은 DB 의 방 1줄(4096글자 + 번호 rev)에 저장. 변경은 paint_apply 함수로 보내면 DB 가 저장하고 방 전체에 뿌림 (supabase.sql)
+   받은 rev 가 이어지지 않으면 놓친 것이므로 그림을 다시 받음. 접속자 수는 Realtime Presence
+   그림이 서버에 있어서, 방을 만든 사람이 나가도 방은 유지됨 */
+var supa = { client: null, channel: null, rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false };
 
-function loadFire(done, fail) {
-	if (fire.db) return done();
-	var files = ["firebase-app-compat.js", "firebase-database-compat.js"];
-	(function next(n) {
-		if (n === files.length) {
-			if (!firebase.apps.length) firebase.initializeApp({ databaseURL: FIREBASE_URL });
-			fire.db = firebase.database();
-			return done();
+function loadSupa(done, fail) {
+	if (supa.client) return done();
+	var s = document.createElement("script");
+	s.src = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2";
+	s.onload = function () {
+		supa.client = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+		done();
+	};
+	s.onerror = function () { fail("Supabase 를 불러오지 못했어요 (cdn.jsdelivr.net 연결 확인)"); };
+	document.head.appendChild(s);
+}
+
+function supaCall(name, args) {
+	return supa.client.rpc(name, args).then(function (r) {
+		if (r.error) throw r.error;
+		return r.data;
+	});
+}
+
+function supaLoadCells(room) {
+	supa.rev = room.rev;
+	onNetMessage({ s: room.cells });
+}
+
+function supaResync() {
+	if (supa.syncing) {
+		supa.again = true;
+		return;
+	}
+	supa.syncing = true;
+	var code = p2p.code;
+	supaCall("paint_get", { p_code: code }).then(function (room) {
+		if (net.mode === "supa" && p2p.code === code && room && room.rev >= supa.rev) supaLoadCells(room);
+	}).catch(function () {}).then(function () {
+		supa.syncing = false;
+		if (supa.again) {
+			supa.again = false;
+			if (net.mode === "supa") supaResync();
 		}
-		var s = document.createElement("script");
-		s.src = "https://www.gstatic.com/firebasejs/10.14.1/" + files[n];
-		s.onload = function () { next(n + 1); };
-		s.onerror = function () { fail("Firebase 를 불러오지 못했어요 (www.gstatic.com 연결 확인)"); };
-		document.head.appendChild(s);
-	})(0);
+	});
 }
 
 /* code 가 없으면 새 방 만들기, 있으면 그 방에 입장 */
-function fireStart(code) {
-	if (net.mode || fire.busy) return;
-	fire.busy = true;
+function supaStart(code) {
+	if (net.mode || supa.busy) return;
+	supa.busy = true;
 	showDiag("");
 	var over = false;
-	var stage = "Firebase 불러오는 중";
+	var stage = "Supabase 불러오는 중";
+	var channel = null;
 	setStatus(stage + "…");
 	var timer = setTimeout(function () {
-		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + ") · 이 네트워크가 막았거나 Firebase 주소가 틀렸어요");
+		fail("접속 시간 초과 (" + JOIN_TIMEOUT / 1000 + "초, " + stage + ") · 이 네트워크가 막았거나 Supabase 프로젝트가 일시정지됐어요");
 	}, JOIN_TIMEOUT);
 
 	function end() {
 		over = true;
-		fire.busy = false;
+		supa.busy = false;
 		clearTimeout(timer);
 	}
 	function fail(text) {
 		if (over) return;
 		end();
+		if (channel) supa.client.removeChannel(channel);
 		setStatus(text);
 	}
-	function dbError(e) { fail("Firebase 오류: " + (e && (e.code || e.message))); }
-	function enter(roomCode, created) {
-		if (over) return;
-		end();
-		fireAttach(roomCode, created);
-	}
-	function create(attempt) {
-		var roomCode = makeCode();
-		fire.db.ref("rooms/" + roomCode + "/meta").transaction(function (cur) {
-			return cur === null ? { v: APP_VERSION } : undefined;
-		}, function (error, committed) {
-			if (error) return dbError(error);
-			if (committed) return enter(roomCode, true);
-			if (attempt < 3) return create(attempt + 1);
-			fail("방 만들기 실패: 빈 방 코드를 찾지 못했어요");
-		}, false);
+	function dbError(e) { fail("Supabase 오류: " + (e && (e.message || e.code) || e)); }
+	function step(text) {
+		stage = text;
+		setStatus(stage + "…");
 	}
 
-	loadFire(function () {
-		if (over) return;
-		stage = "Firebase 서버 연결 중";
-		setStatus(stage + "…");
-		if (!code) return create(0);
-		if (!/^[A-Z0-9]{5}$/.test(code)) return fail("방 코드는 5글자예요");
-		fire.db.ref("rooms/" + code + "/meta").once("value").then(function (snap) {
-			if (over) return;
-			if (!snap.exists()) return fail("방을 찾을 수 없음: " + code);
-			if (versionMismatch(snap.val().v)) {
+	function create(attempt) {
+		var roomCode = makeCode();
+		var mine = encodeSnapshot();   // 혼자 그리던 그림이 있으면 그대로 방에 올림
+		return supaCall("paint_create", { p_code: roomCode, p_v: APP_VERSION, p_cells: mine }).then(function (ok) {
+			if (ok) return { code: roomCode, room: { rev: 0, cells: mine } };
+			if (attempt < 3) return create(attempt + 1);
+			throw new Error("빈 방 코드를 찾지 못했어요");
+		});
+	}
+	function find() {
+		return supaCall("paint_get", { p_code: code }).then(function (room) {
+			if (!room) {
+				fail("방을 찾을 수 없음: " + code);
+			} else if (versionMismatch(room.v)) {
 				fail("");
-				return showVersionMismatch(snap.val().v);
+				showVersionMismatch(room.v);
+			} else {
+				return { code: code, room: room };
 			}
-			enter(code, false);
-		}, dbError);
+		});
+	}
+
+	loadSupa(function () {
+		if (over) return;
+		step("Supabase 서버 연결 중");
+		(code ? find() : create(0)).then(function (found) {
+			if (over || !found) return;
+			step("실시간 연결 중");
+			channel = supa.client.channel("paint:" + found.code);
+			channel.on("broadcast", { event: "paint" }, function (msg) {
+				if (supa.channel !== channel) return;
+				var m = msg.payload || msg;
+				if (m.rev <= supa.rev) return;
+				if (m.rev !== supa.rev + 1) return supaResync();
+				supa.rev = m.rev;
+				onNetMessage(m.clear ? { type: "clear" } : { c: m.c });
+			});
+			channel.on("presence", { event: "sync" }, function () {
+				if (supa.channel !== channel) return;
+				var n = Object.keys(channel.presenceState()).length;
+				setStatus(roomLabel() + "접속 " + Math.max(n, 1) + "명");
+			});
+			channel.subscribe(function (status) {
+				if (status === "SUBSCRIBED") {
+					if (!over) {
+						end();
+						supa.channel = channel;
+						p2p.code = found.code;
+						net.mode = "supa";
+						net.online = true;
+						updateRoomUi();
+						supaLoadCells(found.room);
+					}
+					if (supa.channel !== channel) return;
+					channel.track({});
+					supaResync();   // 구독 전이나 끊긴 사이에 바뀐 것
+				} else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+					if (supa.channel === channel) setStatus(roomLabel() + "연결 끊김, 재접속 중…");
+				}
+			});
+		}).catch(dbError);
 	}, fail);
 }
 
-function fireAttach(code, created) {
-	fire.room = fire.db.ref("rooms/" + code);
-	p2p.code = code;
-	net.mode = "fire";
-	net.online = true;
-	updateRoomUi();
-
-	function listen(ref, handler) {
-		var cb = ref.on("value", handler, function (e) { leaveRoom("Firebase 오류: " + (e.code || e.message)); });
-		fire.stops.push(function () { ref.off("value", cb); });
-	}
-
-	if (created) {   // 혼자 그리던 그림이 있으면 그대로 방에 올림
-		var mine = {};
-		cells.forEach(function (c, i) { if (c) mine[i] = String(COLORS.indexOf(c)); });
-		fire.room.child("cells").set(mine);
-	}
-	listen(fire.room.child("cells"), function (snap) {
-		var v = snap.val() || {};
-		for (var i = 0; i < GRID * GRID; i++) {
-			cells[i] = (i in net.pending) ? net.pending[i] : (COLORS[v[i]] || null);
-		}
-		requestRedraw();
-	});
-
-	fire.me = fire.room.child("users").push();
-	var me = fire.me;
-	listen(fire.db.ref(".info/connected"), function (snap) {
-		if (snap.val() !== true) return setStatus(roomLabel() + "연결 중…");
-		me.onDisconnect().remove().then(function () {
-			if (fire.me === me) me.set(true);
-		});
-	});
-	listen(fire.room.child("users"), function (snap) {
-		setStatus(roomLabel() + "접속 " + Math.max(snap.numChildren(), 1) + "명");
+function supaPost(message) {
+	var args = { p_code: p2p.code, p_changes: message.c || null, p_clear: message.type === "clear" };
+	if (!args.p_changes && !args.p_clear) return;
+	// 보낸 순서대로 저장되게 하나씩 보냄
+	supa.queue = supa.queue.then(function () {
+		return supaCall("paint_apply", args);
+	}).catch(function (e) {
+		if (net.mode !== "supa") return;
+		setStatus(roomLabel() + "저장 실패: " + (e.message || e.code));
+		supaResync();
 	});
 }
 
-function firePost(message) {
-	if (!fire.room) return;
-	var ref = fire.room.child("cells");
-	if (message.type === "clear") return void ref.remove();
-	if (!message.c) return;
-	var changes = {};
-	decodeCells(message.c).forEach(function (c) {
-		changes[c[0]] = c[1] ? String(COLORS.indexOf(c[1])) : null;
-	});
-	ref.update(changes);
-}
-
-function fireLeave() {
-	fire.stops.forEach(function (stop) { stop(); });
-	fire.stops = [];
-	if (fire.me) {
-		fire.me.onDisconnect().cancel();
-		fire.me.remove();
-	}
-	fire.me = null;
-	fire.room = null;
+function supaLeave() {
+	var channel = supa.channel;
+	supa.channel = null;
+	supa.rev = 0;
+	if (channel) supa.client.removeChannel(channel);
 }
 
 /* ---------- 방 나가기 ---------- */
@@ -731,7 +751,7 @@ function leaveRoom(text) {
 		clearInterval(p2p.timer);
 		p2p.timer = null;
 	}
-	if (net.mode === "fire") fireLeave();
+	if (net.mode === "supa") supaLeave();
 	if (net.mode === "host") relay({ type: "closed" });
 	if (net.mode === "guest" && p2p.conn && p2p.conn.open) {
 		try { p2p.conn.send({ type: "bye" }); } catch (e) {}
@@ -752,7 +772,7 @@ function leaveRoom(text) {
 
 /* 창을 닫거나 새로고침하면 바로 방에서 나감 (갑자기 꺼져도 위의 10초 신호 확인으로 정리됨) */
 function leaveOnExit() {
-	if (net.mode === "host" || net.mode === "guest" || net.mode === "fire") leaveRoom();
+	if (net.mode === "host" || net.mode === "guest" || net.mode === "supa") leaveRoom();
 }
 window.addEventListener("pagehide", leaveOnExit);
 window.addEventListener("beforeunload", leaveOnExit);
@@ -803,7 +823,7 @@ function runUpdate() {
 function updateRoomUi() {
 	var busy = !!net.mode;
 	["host", "input", "join"].forEach(function (k) { if (roomUi[k]) roomUi[k].disabled = busy; });
-	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest" || net.mode === "fire") ? "" : "none";
+	if (roomUi.leave) roomUi.leave.style.display = (net.mode === "host" || net.mode === "guest" || net.mode === "supa") ? "" : "none";
 	if (roomUi.update && busy) roomUi.update.style.display = "none";
 }
 

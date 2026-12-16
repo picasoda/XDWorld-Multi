@@ -21,30 +21,13 @@
   - 창이 갑자기 꺼져도 3초마다 `ping` 을 주고받아, 10초 동안 소식이 없으면 나간 것으로 처리 (`HEARTBEAT`, `DEAD_AFTER`)
 - 직접 연결이 막힌 망이면 중계 서버(TURN)가 필요할 수 있음 → 그때는 서버 방식 사용
 
-## 방 코드 (Firebase)
-- `index.html` 의 `FIREBASE_URL` 에 Realtime Database 주소를 넣으면 방 만들기·입장이 Firebase 로 동작. 비어 있으면 위의 P2P
-- 조건: `www.gstatic.com` (SDK), `*.firebasedatabase.app` 로 443 웹소켓이 나갈 수 있어야 함. 무료 동시 접속 100명
-- 구조: `rooms/코드/meta {v}`, `rooms/코드/cells {칸번호: "색 번호"}`, `rooms/코드/users {id: true}`
-- 그림이 서버에 있어서 방을 만든 사람이 나가도 방은 유지됨. 접속자는 연결이 끊기면 `onDisconnect` 로 지워짐
-- 보안 규칙 (콘솔 → Realtime Database → 규칙):
-```json
-{
-  "rules": {
-    "rooms": {
-      "$code": {
-        ".read": "$code.length === 5",
-        ".write": "$code.length === 5",
-        "meta": { ".validate": "newData.hasChildren(['v'])" },
-        "cells": {
-          "$i": { ".validate": "$i.matches(/^[0-9]{1,4}$/) && newData.isString() && newData.val().matches(/^[0-7]$/)" }
-        },
-        "users": { "$u": { ".validate": "newData.val() === true" } },
-        "$other": { ".validate": false }
-      }
-    }
-  }
-}
-```
+## 방 코드 (Supabase)
+- `index.html` 의 `SUPABASE_URL`, `SUPABASE_KEY`(publishable 키, 공개용)를 채우면 방 만들기·입장이 Supabase 로 동작. 비어 있으면 위의 P2P. secret 키는 넣지 않음
+- 처음 한 번: 프로젝트 생성(리전 서울) → SQL Editor 에서 [supabase.sql](../supabase.sql) 실행. Realtime 설정의 `Allow public access` 는 켜 둠(기본값)
+- 저장: `paint_rooms` 방 1줄 = 4096글자 그림 + 번호 `rev`. 테이블 직접 접근은 막고 `paint_create`, `paint_get`, `paint_apply` 함수로만 접근
+- 실시간: `paint_apply` 가 저장 후 `paint:코드` 채널로 변경을 뿌림. `rev` 가 이어지지 않으면 그림을 다시 받음. 접속자 수는 Presence
+- 그림이 서버에 있어서 방을 만든 사람이 나가도 방은 유지됨
+- 조건: `cdn.jsdelivr.net` (SDK), `*.supabase.co` 443 웹소켓. 무료는 동시 접속 200, 초당 메시지 100, 1주 미사용 시 일시정지
 
 ## 버전 확인과 업데이트
 - 버전 = 깃 커밋 번호 7자리. 실행기가 `/launcher/info` 로 알려 줌 → 화면 오른쪽에 `v 번호`
