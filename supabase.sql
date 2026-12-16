@@ -4,7 +4,7 @@
 create table if not exists public.paint_rooms (
   code  text primary key check (code ~ '^[A-Z2-9]{5}$'),
   v     text not null,
-  cells text not null check (length(cells) = 4096 and cells !~ '[^0-7.]'),
+  cells text not null check (length(cells) in (4096, 8192) and cells !~ '[^0-7.]'),
   rev   bigint not null default 0
 );
 
@@ -16,6 +16,10 @@ drop function if exists public.paint_alive(text, int, boolean);
 drop function if exists public.paint_list();
 alter table public.paint_rooms drop column if exists alive_at;
 alter table public.paint_rooms drop column if exists people;
+
+-- cells = 4096 colors + 4096 dig levels ('.' = 0). Old rooms (4096) get the dig part on next change
+alter table public.paint_rooms drop constraint if exists paint_rooms_cells_check;
+alter table public.paint_rooms add constraint paint_rooms_cells_check check (length(cells) in (4096, 8192) and cells !~ '[^0-7.]');
 
 alter table public.paint_rooms enable row level security;
 revoke all on table public.paint_rooms from anon, authenticated;
@@ -61,18 +65,25 @@ begin
   end if;
 
   if p_clear then
-    s := repeat('.', 4096);
+    s := repeat('.', 8192);
   else
+    if length(s) = 4096 then
+      s := s || repeat('.', 4096);
+    end if;
     chars := string_to_array(s, null);
     for k, val in select key, value from jsonb_each(p_changes) loop
-      if k !~ '^[0-7-]$' or jsonb_typeof(val) <> 'array' or jsonb_array_length(val) > 4096 then
+      if k !~ '^([0-7-]|d[0-5])$' or jsonb_typeof(val) <> 'array' or jsonb_array_length(val) > 4096 then
         raise exception 'bad changes';
       end if;
       for i in select value::int from jsonb_array_elements_text(val) loop
         if i < 0 or i > 4095 then
           raise exception 'bad cell';
         end if;
-        chars[i + 1] := case when k = '-' then '.' else k end;
+        if k like 'd%' then
+          chars[4096 + i + 1] := case when k = 'd0' then '.' else right(k, 1) end;
+        else
+          chars[i + 1] := case when k = '-' then '.' else k end;
+        end if;
       end loop;
     end loop;
     s := array_to_string(chars, '');

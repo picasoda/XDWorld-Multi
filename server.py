@@ -31,6 +31,7 @@ PUBLIC = ("/xdworld/", "/resource/", "/index.html")
 lock = threading.Lock()
 cells = {}        # 칸 번호(int) → 색 번호(str)
 COLOR_KEYS = tuple("01234567")  # index.html 의 COLORS 순서. 지우개는 "-"
+DIG_KEYS = tuple("d" + str(n) for n in range(6))  # 파인 단계 0~5 (index.html 의 DIG_LEVELS)
 clients = []      # 접속자별 메시지 큐
 
 
@@ -101,14 +102,15 @@ class Handler(SimpleHTTPRequestHandler):
             elif isinstance(message.get("c"), dict):
                 changed = {}
                 for key, indexes in message["c"].items():
-                    if (key != "-" and key not in COLOR_KEYS) or not isinstance(indexes, list):
+                    dig = key in DIG_KEYS  # 파인 단계: 칸 번호 + MAX_CELLS 에 저장
+                    if (key != "-" and key not in COLOR_KEYS and not dig) or not isinstance(indexes, list):
                         continue
                     valid = [i for i in indexes[:MAX_CELLS] if type(i) is int and 0 <= i < MAX_CELLS]
                     for i in valid:
-                        if key == "-":
-                            cells.pop(i, None)
+                        if key in ("-", "d0"):
+                            cells.pop(i + MAX_CELLS if dig else i, None)
                         else:
-                            cells[i] = key
+                            cells[i + MAX_CELLS if dig else i] = key[-1]
                     if valid:
                         changed[key] = valid
                 if changed:
@@ -126,7 +128,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         q = queue.Queue()
         with lock:  # 현재 그림을 보내는 동안 새 변경이 끼어들지 않게
-            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(MAX_CELLS))}))
+            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(MAX_CELLS * 2))}))
             clients.append(q)
             broadcast_count()
         try:

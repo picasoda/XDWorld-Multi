@@ -11,6 +11,14 @@
 - 클릭 위치: `Module.getMap().ScreenToMapPointEX(new Module.JSVector2D(x, y))`
 - 색 채우기: 상하좌우로 이어진 같은 색 칸을 모두 변경
 
+## 땅 파기 (`파기` 도구)
+- 클릭한 칸을 한 단계(`DIG_STEP` 2m) 더 팜. 드래그는 안 함
+- 한계: 원래 땅에서 최대 `DIG_LEVELS` 5단계(10m), 해발 `DIG_FLOOR` 0m 아래 금지 → 둘 중 얕은 쪽에서 멈춤
+- 칸 하나 = `Module.getEditTerrain().createBoundary(JSVector2D 남서, JSVector2D 북동, 바닥 해발 높이, DIG_ANGLE 60)`. 높이는 깊이가 아니라 해발값
+- 원래 땅 높이: 첫 파기 전에 모든 칸 가운데를 `getMap().getTerrHeight(경도, 위도)` 로 한 번에 잼 (편집 전 값). 0 이 섞이면(지형 아직 안 받음) 1초 뒤 다시
+- 한 칸에 편집 1개: 다시 팔 때 `removeAtIndex(순서)` 후 새로 만듦. `getEditCount()` 가 내 목록과 다르면 `clear()` 후 전부 다시
+- 색: `setEditFaceColor({ slope, bottom })` 흙색. `전체 지우기` 는 파인 것도 되돌림
+
 ## 좌클릭
 - 엔진 기본값은 좌클릭 드래그 = 지도 이동 (`XDGetMouseState()` = `MML_MOVE_GRAB`)
 - 그리기 모드에서는 `window` 캡처 단계에서 `mousedown/mousemove/mouseup` 을 가로채 엔진에 전달하지 않음
