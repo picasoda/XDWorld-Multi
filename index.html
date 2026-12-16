@@ -611,14 +611,15 @@ function guestBeat() {
    - 입장하면 기다리지 않고 Supabase 로 바로 시작하고, 뒤에서 방장과 P2P 를 시도 (방장 peer id 는 Presence 로 전달)
    - ping 에 pong 이 오면 그 참가자만 P2P 로 갈아탐. 안 오면 Supabase 그대로. 끊기면 Supabase 로 복귀 (사람마다 따로)
    - 방장이 중심: P2P 참가자에게는 직접 뿌리고, Supabase 참가자 것은 DB 에서 받아 P2P 쪽에 전달
-   - 세이브: 방 1줄(4096글자 + rev, supabase.sql). Supabase 참가자가 있으면 바로, 모두 P2P 면 3초에 한 번 저장
+   - 세이브: 방 1줄(4096글자 + rev, supabase.sql). Supabase 참가자가 있으면 바로, 모두 P2P 면 3초에 한 번,
+     방장 혼자면 저장 안 함 (누가 들어오거나 방장이 나갈 때 한 번에)
    채널 2개: paint-who:코드 = 접속자·방장 확인(Presence), paint:코드 = 그림 변경 (P2P 참가자는 구독을 끊음) */
 var supa = {
 	client: null, who: null, data: null, removing: Promise.resolve(), host: false,
 	rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null, beat: null,
 	peer: null, peerId: "", links: [],           // 방장: P2P 로 붙은 참가자들
 	direct: null, tried: "", lastSeen: 0,        // 참가자: 방장과의 P2P 연결
-	unsaved: {}, saveTimer: null, relayGuests: 0 // 방장: 아직 DB 에 안 쓴 변경
+	unsaved: {}, saveTimer: null, relayGuests: 0, guests: 0 // 방장: 아직 DB 에 안 쓴 변경, 참가자 수
 };
 var HOST_WAIT = 5000;   // 입장할 때 방장을 기다리는 시간, 방장이 사라진 뒤 방을 닫기까지의 시간(ms). 방장 새로고침은 견디게
 var SAVE_SLOW = 3000;   // 참가자가 모두 P2P 일 때 저장 간격(ms)
@@ -771,16 +772,23 @@ function saveNow() {
 
 function scheduleSave() {
 	if (supa.relayGuests > 0) return saveNow();
+	if (supa.guests === 0) return;   // 방장 혼자: 서버에 안 보냄. 누가 들어오거나 방장이 나갈 때 한 번에 저장
 	if (!supa.saveTimer) supa.saveTimer = setTimeout(saveNow, SAVE_SLOW);
 }
 
 /* 방장: 내 변경 또는 P2P 참가자의 변경 */
 function hostApply(message) {
 	if (message.type === "clear") {
-		cells.fill(null);
-		supa.unsaved = {};
-		linkSend({ type: "clear" });
-		queueApply(applyArgs(null, true));
+		if (supa.guests === 0) {
+			// 혼자: 지운 칸을 저장할 변경으로만 남김 (서버엔 나중에 한 번에)
+			cells.forEach(function (c, i) { if (c !== null) supa.unsaved[i] = null; });
+			cells.fill(null);
+		} else {
+			cells.fill(null);
+			supa.unsaved = {};
+			linkSend({ type: "clear" });
+			queueApply(applyArgs(null, true));
+		}
 	} else if (message.c) {
 		var list = decodeCells(message.c);
 		if (!list.length) return;
@@ -978,12 +986,15 @@ function supaStart(code, asHost) {
 				if (!over && !asHost && host) enter();
 				if (supa.who !== channel) return;
 				if (asHost) {
-					var state = channel.presenceState(), relay = 0;
+					var state = channel.presenceState(), relay = 0, guests = 0;
 					Object.keys(state).forEach(function (k) {
+						if (state[k].some(function (p) { return !p.host; })) guests++;
 						if (state[k].some(function (p) { return !p.host && !p.p2p; })) relay++;
 					});
+					supa.guests = guests;
 					supa.relayGuests = relay;
 					if (relay) saveNow();
+					else if (guests) scheduleSave();   // 혼자 그린 것도 3초 안에 저장
 				} else if (host) {
 					clearTimeout(supa.awayTimer);
 					supa.awayTimer = null;
@@ -1042,7 +1053,7 @@ function supaLeave() {
 	supa.links = [];
 	supa.peerId = supa.tried = "";
 	supa.host = false;
-	supa.rev = supa.relayGuests = 0;
+	supa.rev = supa.relayGuests = supa.guests = 0;
 	supa.unsaved = {};
 	if (peer) peer.destroy();
 	unsubscribeData();
