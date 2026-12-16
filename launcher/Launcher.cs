@@ -316,19 +316,18 @@ static class Shortcut
     }
 }
 
-/* 화면 공통: 어두운 바탕, 평평한 버튼, 단어만 */
+/* 화면 공통: 흰 바탕, 평평한 버튼, 단어만 */
 static class Ui
 {
-    public static readonly Color Back = Color.FromArgb(22, 27, 38);
-    public static readonly Color Card = Color.FromArgb(33, 40, 54);
-    public static readonly Color CardHover = Color.FromArgb(45, 54, 72);
+    public static readonly Color Back = Color.FromArgb(255, 255, 255);
+    public static readonly Color Card = Color.FromArgb(242, 244, 248);
+    public static readonly Color CardHover = Color.FromArgb(228, 233, 241);
     public static readonly Color Accent = Color.FromArgb(61, 123, 244);
     public static readonly Color AccentHover = Color.FromArgb(88, 143, 255);
-    public static readonly Color Text = Color.FromArgb(232, 236, 243);
-    public static readonly Color Dim = Color.FromArgb(132, 143, 162);
-    public static readonly Color Bad = Color.FromArgb(240, 104, 104);
+    public static readonly Color Text = Color.FromArgb(27, 35, 51);
+    public static readonly Color Dim = Color.FromArgb(110, 119, 135);
+    public static readonly Color Bad = Color.FromArgb(214, 69, 69);
 
-    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, string l);
 
     public static Font F(float size, FontStyle style)
@@ -347,11 +346,6 @@ static class Ui
         f.StartPosition = FormStartPosition.CenterScreen;
         f.ClientSize = new Size(w, h);
         try { f.Icon = Icon.ExtractAssociatedIcon(AppFiles.ExePath); } catch { }
-        f.HandleCreated += delegate
-        {
-            int on = 1;   // 제목 표시줄도 어둡게 (Windows 10 20H1 이상)
-            try { DwmSetWindowAttribute(f.Handle, 20, ref on, 4); } catch { }
-        };
     }
 
     public static Label Label(string text, int x, int y, float size, FontStyle style, Color color)
@@ -367,7 +361,7 @@ static class Ui
             Bounds = new Rectangle(x, y, w, h),
             FlatStyle = FlatStyle.Flat,
             BackColor = primary ? Accent : Card,
-            ForeColor = Text,
+            ForeColor = primary ? Color.White : Text,
             Font = F(10f, primary ? FontStyle.Bold : FontStyle.Regular),
             Cursor = Cursors.Hand,
             UseVisualStyleBackColor = false

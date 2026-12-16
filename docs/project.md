@@ -26,7 +26,7 @@ XDWorld 지도 위 멀티플레이 프로젝트. 첫 번째는 픽셀 그림판.
 ## 실행기
 - 소스 하나 [launcher/Launcher.cs](../launcher/Launcher.cs) 로 두 번 빌드 [launcher/build.ps1](../launcher/build.ps1) (Windows 기본 `csc.exe`, .NET Framework 4.x, C# 5 문법만). 설치기는 `/define:SETUP`
 - 배포: 설치기 `https://github.com/picasoda/XDWorld-Multi/raw/main/XDWorld-Multi-Setup.exe`
-- UI: 어두운 바탕, 평평한 버튼. 안내 문구 없이 단어만
+- UI: 흰 바탕, 평평한 버튼. 안내 문구 없이 단어만
 - 설치기
   1. 설치 위치 (기본 `%LOCALAPPDATA%\XDWorld-Multi`, `찾아보기` 로 변경) → `설치`
   2. GitHub 최신 커밋 zip 을 받아 `index.html`, `xdworld/`, `resource/`, `XDWorld-Multi.exe` 를 설치 폴더에 넣고 `.version` 기록
