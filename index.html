@@ -5,27 +5,52 @@
 <title>XDWorld 픽셀 그림판</title>
 <style>
 	#map { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
-	#toolbar {
-		position: absolute; left: 10px; top: 10px; z-index: 10;
+	/* 도구줄: 흰 카드, 파란 주요 버튼, 연한 보조 버튼, 점선 상황별 버튼 */
+	#toolbar, #roombar {
+		position: absolute; left: 12px; z-index: 10;
 		display: flex; gap: 6px; align-items: center;
-		padding: 8px; background: rgba(0, 0, 0, 0.7); border-radius: 6px;
+		padding: 8px; background: #fff; border-radius: 14px;
+		box-shadow: 0 4px 18px rgba(20, 40, 80, 0.14);
+		font: 13px "Malgun Gothic", sans-serif; color: #1b2333;
 	}
-	#roombar {
-		position: absolute; left: 10px; top: 62px; z-index: 10;
-		display: flex; gap: 6px; align-items: center;
-		padding: 8px; background: rgba(0, 0, 0, 0.7); border-radius: 6px;
+	#toolbar { top: 12px; }
+	#roombar { top: 68px; }
+	#toolbar button, #roombar button {
+		height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: 9px;
+		display: inline-flex; align-items: center; gap: 6px;
+		background: #eef3fa; color: #1b2333; font: inherit; cursor: pointer;
 	}
-	#roombar button { height: 28px; cursor: pointer; }
-	#roombar input { height: 24px; width: 64px; text-transform: uppercase; }
-	#roombar .status { color: #fff; font-size: 13px; margin-left: 4px; }
+	#toolbar button:hover, #roombar button:hover { background: #e2ebf7; }
+	#toolbar button:disabled, #roombar button:disabled { opacity: 0.45; cursor: default; }
+	#toolbar svg, #roombar svg { width: 16px; height: 16px; flex: none; }
+	#toolbar .primary, #roombar .primary { background: linear-gradient(#2a8cff, #0b6bd8); color: #fff; font-weight: bold; }
+	#toolbar .primary:hover, #roombar .primary:hover { background: linear-gradient(#3d97ff, #1474e0); }
+	#toolbar .outline, #roombar .outline { background: #fff; border-color: #dde3ec; }
+	#toolbar .dashed, #roombar .dashed { background: #fff; border: 1px dashed #c3ccd9; }
+	#toolbar .outline:hover, #roombar .outline:hover, #toolbar .dashed:hover, #roombar .dashed:hover { background: #f3f7fc; }
+	#toolbar button.color { width: 32px; padding: 0; border: 0; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.1); }
+	#toolbar button.selected { outline: 2px solid #2a8cff; outline-offset: 2px; }
+	#toolbar .toggle .sw { width: 30px; height: 18px; border-radius: 9px; background: #cfd6e0; position: relative; transition: background .15s; }
+	#toolbar .toggle .sw::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
+	#toolbar .toggle.on .sw { background: #1e88ff; }
+	#toolbar .toggle.on .sw::after { left: 14px; }
+	#toolbar .sep { width: 1px; height: 22px; background: #e3e8ef; margin: 0 2px; }
+	#roombar input {
+		height: 32px; width: 84px; box-sizing: border-box; padding: 0 10px;
+		border: 1px solid #dde3ec; border-radius: 9px; font: inherit; text-transform: uppercase; outline: none;
+	}
+	#roombar input:focus { border-color: #2a8cff; }
+	#roombar .status {
+		display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px;
+		border-radius: 14px; background: #eef3fa; font-size: 12px;
+	}
+	#roombar .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #2ecc71; }
+	#roombar .ver { color: #8a93a3; font-size: 12px; margin: 0 4px; }
 	#netlog {
-		position: absolute; left: 10px; top: 112px; z-index: 10; display: none; max-width: 640px;
+		position: absolute; left: 12px; top: 124px; z-index: 10; display: none; max-width: 640px;
 		padding: 8px 10px; background: rgba(0, 0, 0, 0.75); color: #ddd; font-size: 12px; line-height: 1.5;
 		white-space: pre-wrap; border-radius: 6px;
 	}
-	#toolbar button { height: 28px; cursor: pointer; border: 2px solid transparent; border-radius: 4px; }
-	#toolbar button.color { width: 28px; }
-	#toolbar button.selected { border-color: #fff; box-shadow: 0 0 0 2px #000; }
 </style>
 </head>
 <body>
@@ -1110,7 +1135,7 @@ function updateRoomUi() {
 	if (roomUi.update && busy) roomUi.update.style.display = "none";
 	if (roomUi.mine) {
 		var mine = SUPABASE_URL ? myRoom() : "";
-		roomUi.mine.textContent = "내 방 열기 (" + mine + ")";
+		roomUi.mine.lastChild.textContent = "내 방 " + mine;
 		roomUi.mine.style.display = mine && !busy ? "" : "none";
 	}
 }
@@ -1207,16 +1232,63 @@ function bindMouse() {
 	}, true);
 }
 
+/* 도구줄 아이콘 (선 아이콘, 글자색을 따름) */
+var ICONS = {
+	eraser: '<path d="M7 21h10M5.5 13.5l6-6 6 6-5 5H8.5z"/><path d="M11.5 7.5l3-3 6 6-3 3"/>',
+	trash: '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/>',
+	plus: '<path d="M12 5v14M5 12h14"/>',
+	folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+	enter: '<path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M4 12h11M11 8l4 4-4 4"/>',
+	exit: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M9 12h11M16 8l4 4-4 4"/>',
+	refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/>'
+};
+
+function makeButton(label, cls, icon) {
+	var button = document.createElement("button");
+	if (cls) button.className = cls;
+	if (icon) button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICONS[icon] + "</svg>";
+	if (label || icon) {
+		var span = document.createElement("span");
+		span.textContent = label;
+		button.appendChild(span);
+	}
+	return button;
+}
+
 function createToolbar() {
 	var toolbar = document.getElementById("toolbar");
 	var tools = [];
 
-	function addButton(label, onClick) {
-		var button = document.createElement("button");
-		button.textContent = label;
+	function addButton(label, onClick, cls, icon) {
+		var button = makeButton(label, cls, icon);
 		button.onclick = function () { onClick(button); };
 		toolbar.appendChild(button);
 		return button;
+	}
+
+	/* 켬/끔 스위치 버튼. 글자는 켬·끔에 따라 바뀔 수 있음 */
+	function addToggle(onLabel, offLabel, on, onChange) {
+		var button = addButton("", function () {
+			on = !on;
+			onChange(on);
+			paint();
+		}, "toggle");
+		var text = document.createElement("span");
+		var sw = document.createElement("span");
+		sw.className = "sw";
+		button.appendChild(text);
+		button.appendChild(sw);
+		function paint() {
+			text.textContent = on ? onLabel : offLabel;
+			button.classList.toggle("on", on);
+		}
+		paint();
+	}
+
+	function addSep() {
+		var s = document.createElement("span");
+		s.className = "sep";
+		toolbar.appendChild(s);
 	}
 
 	function select(button, color) {
@@ -1234,16 +1306,12 @@ function createToolbar() {
 		if (color === currentColor) button.classList.add("selected");
 	});
 
-	tools.push(addButton("지우개", function (b) { select(b, null); }));
-	addButton("채우기: 끔", function (b) {
-		fillMode = !fillMode;
-		b.textContent = fillMode ? "채우기: 켬" : "채우기: 끔";
-	});
-	addButton("전체 지우기", clearAll);
-	addButton("모드: 그리기", function (b) {
-		paintMode = !paintMode;
-		b.textContent = paintMode ? "모드: 그리기" : "모드: 지도 이동";
-	});
+	tools.push(addButton("지우개", function (b) { select(b, null); }, "outline", "eraser"));
+	addSep();
+	addToggle("채우기", "채우기", fillMode, function (on) { fillMode = on; });
+	addToggle("그리기", "지도 이동", paintMode, function (on) { paintMode = on; });
+	addSep();
+	addButton("전체 지우기", clearAll, "dashed", "trash");
 
 	createRoomBar();
 }
@@ -1252,12 +1320,11 @@ function createToolbar() {
 function createRoomBar() {
 	var bar = document.getElementById("roombar");
 
-	roomUi.host = document.createElement("button");
-	roomUi.host.textContent = "방 만들기";
+	roomUi.host = makeButton("방 만들기", "primary", "plus");
 	roomUi.host.onclick = function () { hostRoom(); };
 	bar.appendChild(roomUi.host);
 
-	roomUi.mine = document.createElement("button");
+	roomUi.mine = makeButton("", "", "folder");
 	roomUi.mine.onclick = function () { supaStart(myRoom(), true); };
 	bar.appendChild(roomUi.mine);
 
@@ -1267,13 +1334,11 @@ function createRoomBar() {
 	roomUi.input.onkeydown = function (e) { if (e.key === "Enter") joinRoom(roomUi.input.value); };
 	bar.appendChild(roomUi.input);
 
-	roomUi.join = document.createElement("button");
-	roomUi.join.textContent = "입장";
+	roomUi.join = makeButton("입장", "primary", "enter");
 	roomUi.join.onclick = function () { joinRoom(roomUi.input.value); };
 	bar.appendChild(roomUi.join);
 
-	roomUi.leave = document.createElement("button");
-	roomUi.leave.textContent = "나가기";
+	roomUi.leave = makeButton("나가기", "dashed", "exit");
 	roomUi.leave.style.display = "none";
 	roomUi.leave.onclick = function () { leaveRoom(); };
 	bar.appendChild(roomUi.leave);
@@ -1283,15 +1348,13 @@ function createRoomBar() {
 	net.status.textContent = "접속 중…";
 	bar.appendChild(net.status);
 
-	roomUi.update = document.createElement("button");
-	roomUi.update.textContent = "업데이트";
+	roomUi.update = makeButton("업데이트", "outline", "refresh");
 	roomUi.update.style.display = "none";
 	roomUi.update.onclick = runUpdate;
 	bar.appendChild(roomUi.update);
 
 	roomUi.version = document.createElement("span");
-	roomUi.version.className = "status";
-	roomUi.version.style.opacity = "0.6";
+	roomUi.version.className = "ver";
 	bar.appendChild(roomUi.version);
 	updateRoomUi();
 

@@ -8,6 +8,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -316,23 +317,34 @@ static class Shortcut
     }
 }
 
-/* 화면 공통: 흰 바탕, 평평한 버튼, 단어만 */
+/* 화면 공통: 흰 바탕, 둥근 모서리, 파란 그라데이션 주요 버튼, 선 아이콘(Segoe MDL2 Assets), 단어만 */
 static class Ui
 {
-    public static readonly Color Back = Color.FromArgb(255, 255, 255);
-    public static readonly Color Card = Color.FromArgb(242, 244, 248);
-    public static readonly Color CardHover = Color.FromArgb(228, 233, 241);
-    public static readonly Color Accent = Color.FromArgb(61, 123, 244);
-    public static readonly Color AccentHover = Color.FromArgb(88, 143, 255);
+    public static readonly Color Back = Color.White;
+    public static readonly Color Soft = Color.FromArgb(238, 243, 250);
+    public static readonly Color SoftHover = Color.FromArgb(226, 235, 247);
+    public static readonly Color Line = Color.FromArgb(221, 227, 236);
+    public static readonly Color Selected = Color.FromArgb(225, 237, 253);
+    public static readonly Color Accent = Color.FromArgb(42, 140, 255);
+    public static readonly Color AccentDark = Color.FromArgb(11, 107, 216);
     public static readonly Color Text = Color.FromArgb(27, 35, 51);
     public static readonly Color Dim = Color.FromArgb(110, 119, 135);
     public static readonly Color Bad = Color.FromArgb(214, 69, 69);
+
+    // Segoe MDL2 Assets 글자 아이콘
+    public const string IcAdd = "", IcFolder = "", IcRemove = "", IcCode = "", IcEnter = "",
+                        IcPerson = "", IcDownload = "", IcPlay = "", IcRefresh = "", IcNext = "";
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, string l);
 
     public static Font F(float size, FontStyle style)
     {
         return new Font("맑은 고딕", size, style);
+    }
+
+    public static Font IconFont(float size)
+    {
+        return new Font("Segoe MDL2 Assets", size, FontStyle.Regular);
     }
 
     public static void Setup(Form f, string title, int w, int h)
@@ -353,34 +365,28 @@ static class Ui
         return new Label { Text = text, Location = new Point(x, y), AutoSize = true, Font = F(size, style), ForeColor = color };
     }
 
-    public static Button Button(string text, int x, int y, int w, int h, bool primary)
+    public static RButton Button(string text, int x, int y, int w, int h, RButton.Kinds kind, string icon)
     {
-        var b = new FlatButton
+        return new RButton
         {
             Text = text,
             Bounds = new Rectangle(x, y, w, h),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = primary ? Accent : Card,
-            ForeColor = primary ? Color.White : Text,
-            Font = F(10f, primary ? FontStyle.Bold : FontStyle.Regular),
-            Cursor = Cursors.Hand,
-            UseVisualStyleBackColor = false
+            Kind = kind,
+            Icon = icon,
+            Font = F(10f, kind == RButton.Kinds.Primary ? FontStyle.Bold : FontStyle.Regular)
         };
-        b.FlatAppearance.BorderSize = 0;
-        b.FlatAppearance.MouseOverBackColor = primary ? AccentHover : CardHover;
-        b.FlatAppearance.MouseDownBackColor = primary ? AccentHover : CardHover;
-        return b;
     }
 
-    /* 테두리 없는 입력칸을 카드 안에 넣음 */
-    public static Panel Input(TextBox box, int x, int y, int w, int h, float size)
+    /* 둥근 흰 입력칸 (테두리 + 왼쪽 아이콘) */
+    public static RoundBox Input(TextBox box, int x, int y, int w, int h, float size, string icon)
     {
-        var p = new Panel { Bounds = new Rectangle(x, y, w, h), BackColor = Card, Cursor = Cursors.IBeam };
+        var p = new RoundBox { Bounds = new Rectangle(x, y, w, h), Fill = Back, Border = Line, Glyph = icon, Cursor = Cursors.IBeam };
+        int left = icon != null ? 40 : 14;
         box.BorderStyle = BorderStyle.None;
-        box.BackColor = Card;
+        box.BackColor = Back;
         box.ForeColor = Text;
         box.Font = F(size, FontStyle.Regular);
-        box.Bounds = new Rectangle(12, (h - box.PreferredHeight) / 2, w - 24, box.PreferredHeight);
+        box.Bounds = new Rectangle(left, (h - box.PreferredHeight) / 2, w - left - 12, box.PreferredHeight);
         p.Controls.Add(box);
         p.Click += delegate { box.Focus(); };
         return p;
@@ -390,16 +396,145 @@ static class Ui
     {
         box.HandleCreated += delegate { SendMessage(box.Handle, 0x1501, (IntPtr)1, text); };   // EM_SETCUEBANNER
     }
+
+    public static GraphicsPath Round(RectangleF r, float radius)
+    {
+        float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+        var p = new GraphicsPath();
+        if (d <= 0) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    /* 둥근 컨트롤의 모서리 밖은 부모 바탕색으로 */
+    public static void ClearToParent(Control c, Graphics g)
+    {
+        g.Clear(c.Parent != null ? c.Parent.BackColor : Back);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+    }
 }
 
-/* 평평한 버튼: 포커스·기본 버튼 테두리를 그리지 않음 */
-class FlatButton : Button
+/* 둥근 버튼: 주요(파란 그라데이션) / 연한 / 테두리 / 점선 / 글자만 */
+class RButton : Control, IButtonControl
 {
-    protected override bool ShowFocusCues { get { return false; } }
-    public override void NotifyDefault(bool value) { base.NotifyDefault(false); }
+    public enum Kinds { Primary, Soft, Outline, Dashed, Ghost }
+
+    Kinds kind;
+    string icon;
+    bool hover, down;
+    public int Radius = 10;
+
+    public RButton()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        Cursor = Cursors.Hand;
+    }
+
+    public Kinds Kind { get { return kind; } set { kind = value; Invalidate(); } }
+    public string Icon { get { return icon; } set { icon = value; Invalidate(); } }
+
+    public DialogResult DialogResult { get; set; }
+    public void NotifyDefault(bool value) { }
+    public void PerformClick() { if (Enabled && Visible) OnClick(EventArgs.Empty); }
+
+    protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = down = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        Ui.ClearToParent(this, g);
+        bool on = hover && Enabled;
+        var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        Color fore = Ui.Text;
+        using (GraphicsPath path = Ui.Round(r, Radius))
+        {
+            switch (kind)
+            {
+                case Kinds.Primary:
+                    Color top = on ? Color.FromArgb(61, 151, 255) : Ui.Accent;
+                    Color bottom = down ? Color.FromArgb(8, 92, 190) : (on ? Color.FromArgb(20, 116, 224) : Ui.AccentDark);
+                    using (var b = new LinearGradientBrush(new RectangleF(0, 0, Width, Height), top, bottom, 90f)) g.FillPath(b, path);
+                    fore = Color.White;
+                    break;
+                case Kinds.Soft:
+                    using (var b = new SolidBrush(on ? Ui.SoftHover : Ui.Soft)) g.FillPath(b, path);
+                    break;
+                case Kinds.Outline:
+                case Kinds.Dashed:
+                    using (var b = new SolidBrush(on ? Color.FromArgb(243, 247, 252) : Ui.Back)) g.FillPath(b, path);
+                    using (var p = new Pen(kind == Kinds.Dashed ? Color.FromArgb(195, 204, 217) : Ui.Line))
+                    {
+                        if (kind == Kinds.Dashed) p.DashPattern = new float[] { 4, 3 };
+                        g.DrawPath(p, path);
+                    }
+                    break;
+                default:
+                    if (on) using (var b = new SolidBrush(Ui.Soft)) g.FillPath(b, path);
+                    fore = Ui.Dim;
+                    break;
+            }
+        }
+
+        if (!Enabled) fore = Color.FromArgb(120, fore);
+        var flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+        Size ts = TextRenderer.MeasureText(g, Text, Font, Size.Empty, flags);
+        int iw = 0;
+        using (Font f = Ui.IconFont(Font.Size))
+        {
+            Size isz = Size.Empty;
+            if (!string.IsNullOrEmpty(icon))
+            {
+                isz = TextRenderer.MeasureText(g, icon, f, Size.Empty, flags);
+                iw = isz.Width + 7;
+            }
+            int x = (Width - iw - ts.Width) / 2;
+            if (iw > 0) TextRenderer.DrawText(g, icon, f, new Rectangle(x, 1, isz.Width, Height), fore, flags);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(x + iw, 0, ts.Width + 2, Height), fore, flags);
+        }
+        if (!Enabled) using (var b = new SolidBrush(Color.FromArgb(110, Color.White))) using (GraphicsPath path = Ui.Round(r, Radius)) g.FillPath(b, path);
+    }
 }
 
-/* 얇은 진행 막대. Value -1 이면 왕복 애니메이션 */
+/* 둥근 판: 입력칸·목록의 바탕 */
+class RoundBox : Panel
+{
+    public Color Fill = Ui.Soft;
+    public Color Border = Color.Empty;
+    public string Glyph;
+    public int Radius = 10;
+
+    public RoundBox()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        Ui.ClearToParent(this, g);
+        using (GraphicsPath path = Ui.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius))
+        {
+            using (var b = new SolidBrush(Fill)) g.FillPath(b, path);
+            if (Border != Color.Empty) using (var p = new Pen(Border)) g.DrawPath(p, path);
+        }
+        if (Glyph != null)
+            using (Font f = Ui.IconFont(11f))
+                TextRenderer.DrawText(g, Glyph, f, new Rectangle(14, 1, 22, Height), Ui.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+    }
+}
+
+/* 둥근 진행 막대. Value -1 이면 왕복 애니메이션 */
 class Bar : Control
 {
     int value, pos;
@@ -407,11 +542,10 @@ class Bar : Control
 
     public Bar()
     {
-        DoubleBuffered = true;
-        BackColor = Ui.Card;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         timer.Tick += delegate
         {
-            pos = (pos + 5) % (Width + 90);
+            pos = (pos + 5) % (Width + 110);
             Invalidate();
         };
     }
@@ -429,10 +563,20 @@ class Bar : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        using (var b = new SolidBrush(Ui.Accent))
+        Graphics g = e.Graphics;
+        Ui.ClearToParent(this, g);
+        float rad = Height / 2f;
+        using (GraphicsPath track = Ui.Round(new RectangleF(0, 0, Width, Height), rad))
         {
-            if (value < 0) e.Graphics.FillRectangle(b, pos - 90, 0, 90, Height);
-            else e.Graphics.FillRectangle(b, 0, 0, Width * Math.Min(value, 100) / 100, Height);
+            using (var b = new SolidBrush(Color.FromArgb(230, 235, 242))) g.FillPath(b, track);
+            g.SetClip(track);
+            RectangleF fill = value < 0 ? new RectangleF(pos - 110, 0, 110, Height)
+                                        : new RectangleF(0, 0, Width * Math.Min(value, 100) / 100f, Height);
+            if (fill.Width > 0)
+                using (GraphicsPath p = Ui.Round(fill, rad))
+                using (var b = new LinearGradientBrush(new RectangleF(0, 0, Width, Height), Color.FromArgb(56, 156, 255), Ui.AccentDark, 0f))
+                    g.FillPath(b, p);
+            g.ResetClip();
         }
     }
 
@@ -451,7 +595,7 @@ class SetupForm : Form
     string dir;
     bool busy, done;
     TextBox txtDir;
-    Button btnBrowse, btnGo;
+    RButton btnBrowse, btnGo;
     Bar bar;
     Label lblStatus;
 
@@ -461,20 +605,21 @@ class SetupForm : Form
         dir = overrideDir != null ? Path.GetFullPath(overrideDir) : (AppFiles.LoadSavedDir() ?? AppFiles.DefaultDir);
         Ui.Setup(this, "XDWorld-Multi 설치", 400, 270);
 
-        Controls.Add(Ui.Label("XDWorld-Multi", 26, 24, 16f, FontStyle.Bold, Ui.Text));
-        Controls.Add(Ui.Label("설치 위치", 28, 84, 9f, FontStyle.Regular, Ui.Dim));
+        Controls.Add(Ui.Label("XDWorld-Multi", 24, 22, 16f, FontStyle.Bold, Ui.Text));
+        Controls.Add(Ui.Label("설치 위치", 26, 76, 9.5f, FontStyle.Bold, Ui.Text));
         txtDir = new TextBox { ReadOnly = true, Text = dir, TabStop = false };
-        Controls.Add(Ui.Input(txtDir, 28, 106, 252, 38, 9.5f));
-        txtDir.BackColor = Ui.Card;
-        btnBrowse = Ui.Button("찾아보기", 288, 106, 84, 38, false);
+        Controls.Add(Ui.Input(txtDir, 26, 102, 244, 42, 9.5f, Ui.IcFolder));
+        txtDir.BackColor = Ui.Back;
+        btnBrowse = Ui.Button("찾아보기", 278, 102, 96, 42, RButton.Kinds.Outline, Ui.IcFolder);
         btnBrowse.Click += delegate { Browse(); };
         Controls.Add(btnBrowse);
 
-        bar = new Bar { Bounds = new Rectangle(28, 166, 344, 4), Visible = false };
-        lblStatus = new Label { Bounds = new Rectangle(28, 176, 344, 20), ForeColor = Ui.Dim, Font = Ui.F(9f, FontStyle.Regular) };
+        bar = new Bar { Bounds = new Rectangle(26, 160, 348, 8), Visible = false };
+        lblStatus = new Label { Bounds = new Rectangle(26, 174, 348, 20), ForeColor = Ui.Dim, Font = Ui.F(9f, FontStyle.Regular) };
         Controls.AddRange(new Control[] { bar, lblStatus });
 
-        btnGo = Ui.Button("설치", 28, 206, 344, 42, true);
+        btnGo = Ui.Button("설치", 26, 204, 348, 46, RButton.Kinds.Primary, Ui.IcDownload);
+        btnGo.Font = Ui.F(11f, FontStyle.Bold);
         btnGo.Click += delegate { Go(); };
         Controls.Add(btnGo);
         AcceptButton = btnGo;
@@ -549,6 +694,7 @@ class SetupForm : Form
             lblStatus.ForeColor = Ui.Bad;
             lblStatus.Text = r.Message;
             btnGo.Text = "재시도";
+            btnGo.Icon = Ui.IcRefresh;
             btnGo.Enabled = btnBrowse.Enabled = true;
             return;
         }
@@ -556,6 +702,7 @@ class SetupForm : Form
         bar.Value = 100;
         lblStatus.Text = "완료";
         btnGo.Text = "실행";
+        btnGo.Icon = Ui.IcPlay;
         btnGo.Enabled = true;
     }
 }
@@ -760,7 +907,7 @@ class LauncherForm : Form
     Panel pnlUpdate, pnlMain;
     Label lblFromTo, lblStatus, lblVersion, lblMainStatus;
     Bar bar;
-    Button btnRetry, btnSkip, btnOpen, btnRemove;
+    RButton btnRetry, btnSkip, btnOpen, btnRemove;
     ListBox lstRooms;
     TextBox txtCode;
 
@@ -789,12 +936,12 @@ class LauncherForm : Form
     void BuildUpdate()
     {
         var c = pnlUpdate.Controls;
-        c.Add(Ui.Label("업데이트", 26, 150, 16f, FontStyle.Bold, Ui.Text));
-        lblFromTo = Ui.Label("", 28, 194, 11f, FontStyle.Regular, Ui.Dim);
-        bar = new Bar { Bounds = new Rectangle(28, 236, 304, 4) };
-        lblStatus = new Label { Bounds = new Rectangle(28, 248, 304, 40), ForeColor = Ui.Dim, Font = Ui.F(9f, FontStyle.Regular) };
-        btnRetry = Ui.Button("재시도", 28, 296, 148, 40, true);
-        btnSkip = Ui.Button("건너뛰기", 184, 296, 148, 40, false);
+        c.Add(Ui.Label("업데이트", 26, 140, 18f, FontStyle.Bold, Ui.Text));
+        lblFromTo = Ui.Label("", 28, 188, 12f, FontStyle.Regular, Ui.Text);
+        bar = new Bar { Bounds = new Rectangle(28, 230, 304, 8) };
+        lblStatus = new Label { Bounds = new Rectangle(28, 246, 304, 40), ForeColor = Ui.Dim, Font = Ui.F(9f, FontStyle.Regular) };
+        btnRetry = Ui.Button("재시도", 28, 292, 148, 42, RButton.Kinds.Outline, Ui.IcRefresh);
+        btnSkip = Ui.Button("건너뛰기", 184, 292, 148, 42, RButton.Kinds.Outline, Ui.IcNext);
         btnRetry.Visible = btnSkip.Visible = false;
         btnRetry.Click += async delegate { latest = null; await RunUpdateAsync(); };
         btnSkip.Click += delegate { StartMain(); };
@@ -808,41 +955,50 @@ class LauncherForm : Form
         lblVersion = new Label { Bounds = new Rectangle(236, 30, 100, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Dim, Font = Ui.F(8.5f, FontStyle.Regular) };
         c.Add(lblVersion);
 
-        var btnNew = Ui.Button("새 방", 24, 72, 312, 48, true);
-        btnNew.Font = Ui.F(11f, FontStyle.Bold);
+        var btnNew = Ui.Button("새 방", 24, 68, 312, 50, RButton.Kinds.Primary, Ui.IcAdd);
+        btnNew.Font = Ui.F(12f, FontStyle.Bold);
+        btnNew.Radius = 12;
         btnNew.Click += delegate { OpenPage("?host=1"); };
         c.Add(btnNew);
 
-        c.Add(Ui.Label("내 방", 24, 138, 9f, FontStyle.Regular, Ui.Dim));
+        c.Add(Ui.Label("내 방", 24, 134, 10f, FontStyle.Bold, Ui.Text));
+        var listBox = new RoundBox { Bounds = new Rectangle(24, 160, 312, 162), Fill = Color.FromArgb(244, 247, 251), Radius = 12 };
         lstRooms = new ListBox
         {
-            Bounds = new Rectangle(24, 160, 312, 168),
+            Bounds = new Rectangle(6, 6, 300, 150),
             BorderStyle = BorderStyle.None,
-            BackColor = Ui.Card,
+            BackColor = listBox.Fill,
             ForeColor = Ui.Text,
             DrawMode = DrawMode.OwnerDrawFixed,
             ItemHeight = 38,
             IntegralHeight = false
         };
-        var codeFont = Ui.F(10.5f, FontStyle.Bold);
-        var timeFont = Ui.F(9f, FontStyle.Regular);
+        var codeFont = Ui.F(10.5f, FontStyle.Regular);
+        var timeFont = Ui.F(9.5f, FontStyle.Regular);
         lstRooms.DrawItem += delegate (object s, DrawItemEventArgs e)
         {
             if (e.Index < 0) return;
             var room = (Room)lstRooms.Items[e.Index];
             bool selected = (e.State & DrawItemState.Selected) != 0;
-            using (var b = new SolidBrush(selected ? Ui.CardHover : Ui.Card)) e.Graphics.FillRectangle(b, e.Bounds);
-            if (selected) using (var b = new SolidBrush(Ui.Accent)) e.Graphics.FillRectangle(b, e.Bounds.X, e.Bounds.Y, 3, e.Bounds.Height);
+            Graphics g = e.Graphics;
+            using (var b = new SolidBrush(listBox.Fill)) g.FillRectangle(b, e.Bounds);
+            if (selected)
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath p = Ui.Round(new RectangleF(e.Bounds.X, e.Bounds.Y + 2, e.Bounds.Width - 1, e.Bounds.Height - 4), 8))
+                using (var b = new SolidBrush(Ui.Selected)) g.FillPath(b, p);
+            }
             var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
-            TextRenderer.DrawText(e.Graphics, room.Code, codeFont, new Rectangle(e.Bounds.X + 16, e.Bounds.Y, 120, e.Bounds.Height), Ui.Text, flags);
-            TextRenderer.DrawText(e.Graphics, room.Time, timeFont, new Rectangle(e.Bounds.Right - 160, e.Bounds.Y, 146, e.Bounds.Height), Ui.Dim, flags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, room.Code, codeFont, new Rectangle(e.Bounds.X + 14, e.Bounds.Y, 120, e.Bounds.Height), Ui.Text, flags);
+            TextRenderer.DrawText(g, room.Time, timeFont, new Rectangle(e.Bounds.Right - 160, e.Bounds.Y, 146, e.Bounds.Height), Ui.Text, flags | TextFormatFlags.Right);
         };
         lstRooms.SelectedIndexChanged += delegate { RefreshRoomButtons(); };
         lstRooms.DoubleClick += delegate { OpenRoom(); };
-        c.Add(lstRooms);
+        listBox.Controls.Add(lstRooms);
+        c.Add(listBox);
 
-        btnOpen = Ui.Button("열기", 24, 336, 152, 36, false);
-        btnRemove = Ui.Button("빼기", 184, 336, 152, 36, false);
+        btnOpen = Ui.Button("열기", 24, 332, 152, 40, RButton.Kinds.Soft, Ui.IcFolder);
+        btnRemove = Ui.Button("빼기", 184, 332, 152, 40, RButton.Kinds.Soft, Ui.IcRemove);
         btnOpen.Click += delegate { OpenRoom(); };
         btnRemove.Click += delegate { RemoveRoom(); };
         c.AddRange(new Control[] { btnOpen, btnRemove });
@@ -850,15 +1006,14 @@ class LauncherForm : Form
         txtCode = new TextBox { MaxLength = 5, CharacterCasing = CharacterCasing.Upper };
         Ui.Placeholder(txtCode, "코드");
         txtCode.KeyDown += delegate (object s, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Join(); } };
-        c.Add(Ui.Input(txtCode, 24, 388, 200, 42, 11f));
-        var btnJoin = Ui.Button("입장", 232, 388, 104, 42, true);
+        c.Add(Ui.Input(txtCode, 24, 382, 196, 44, 11f, Ui.IcCode));
+        var btnJoin = Ui.Button("입장", 228, 382, 108, 44, RButton.Kinds.Primary, Ui.IcEnter);
+        btnJoin.Font = Ui.F(11f, FontStyle.Bold);
         btnJoin.Click += delegate { Join(); };
         c.Add(btnJoin);
 
-        var btnSolo = Ui.Button("혼자", 18, 438, 56, 26, false);
-        btnSolo.BackColor = Ui.Back;
-        btnSolo.ForeColor = Ui.Dim;
-        btnSolo.Font = Ui.F(9f, FontStyle.Regular);
+        var btnSolo = Ui.Button("혼자", 18, 434, 74, 28, RButton.Kinds.Ghost, Ui.IcPerson);
+        btnSolo.Font = Ui.F(9.5f, FontStyle.Regular);
         btnSolo.Click += delegate { OpenPage(""); };
         lblMainStatus = new Label { Bounds = new Rectangle(80, 442, 256, 20), TextAlign = ContentAlignment.MiddleRight, ForeColor = Ui.Bad, Font = Ui.F(9f, FontStyle.Regular) };
         c.AddRange(new Control[] { btnSolo, lblMainStatus });
