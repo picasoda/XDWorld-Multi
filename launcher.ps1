@@ -88,7 +88,7 @@ function Invoke-Request($ctx) {
     if ($path -eq "/launcher/info") { Send-Json $ctx @{ version = (Get-AppVersion) }; return }
     if ($path -eq "/launcher/update" -and $ctx.Request.HttpMethod -eq "POST") { Send-Json $ctx (Update-App); return }
 
-    # 그림판에 필요한 파일만, 폴더 밖으로 나가는 경로는 거부
+    # 페이지에 필요한 파일만, 폴더 밖으로 나가는 경로는 거부
     $allowed = $false
     foreach ($p in $Public) { if ($path.StartsWith($p)) { $allowed = $true } }
     $file = [IO.Path]::GetFullPath((Join-Path $AppDir ($path.TrimStart("/") -replace "/", "\")))

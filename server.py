@@ -1,8 +1,8 @@
-"""픽셀 그림판 멀티플레이 서버 (파이썬 기본 모듈만 사용, 설치 필요 없음)
+"""XDWorld-Multi 멀티플레이 서버 (파이썬 기본 모듈만 사용, 설치 필요 없음)
 
 - 프로젝트 폴더 전체를 정적 파일로 제공 (엔진 경로 그대로 사용)
-- GET  /paint/events : 실시간 수신 (Server-Sent Events). 접속하면 현재 그림 전체를 먼저 보냄
-- POST /paint/send   : 칠한 칸 / 전체 지우기 전송 → 서버가 순서를 정해 모두에게 전달
+- GET  /paint/events : 실시간 수신 (Server-Sent Events). 접속하면 현재 상태 전체를 먼저 보냄
+- POST /paint/send   : 바뀐 자리 / 전체 되돌리기 전송 → 서버가 순서를 정해 모두에게 전달
 
 실행: python server.py [포트] [--share]
   --share : localhost.run 으로 인터넷 링크를 만들어 출력 (Windows 기본 ssh 사용, 설치 없음)
@@ -25,13 +25,12 @@ SHARE = "--share" in sys.argv
 PORT = int(ARGS[0]) if ARGS else 8770
 ROOT = os.path.abspath(os.path.dirname(__file__))
 PAGE = "/index.html"
-MAX_CELLS = 64 * 64
+MAX_STATE = 65536  # 상태 글자 수 상한 (supabase.sql 과 같음)
 PUBLIC = ("/xdworld/", "/resource/", "/index.html")
 
 lock = threading.Lock()
-cells = {}        # 칸 번호(int) → 색 번호(str)
-COLOR_KEYS = tuple("01234567")  # index.html 의 COLORS 순서. 지우개는 "-"
-DIG_KEYS = tuple("d" + str(n) for n in range(6))  # 파인 단계 0~5 (index.html 의 DIG_LEVELS)
+cells = {}        # 자리 번호(int) → 글자(str). 뜻은 index.html 이 정함
+KEY = re.compile(r"^[0-9a-z.]$")
 clients = []      # 접속자별 메시지 큐
 
 
@@ -57,7 +56,7 @@ class Handler(SimpleHTTPRequestHandler):
         return None
 
     def end_headers(self):
-        # 상대가 자기 PC(localhost)에서 연 페이지도 그림 정보를 주고받을 수 있게 허용
+        # 상대가 자기 PC(localhost)에서 연 페이지도 상태를 주고받을 수 있게 허용
         if self.path.startswith("/paint/"):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -77,7 +76,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.startswith("/paint/events"):
             self.stream_events()
             return
-        # 링크로 공개되므로 그림판에 필요한 파일만 제공
+        # 링크로 공개되므로 페이지에 필요한 파일만 제공
         path = posixpath.normpath(urllib.parse.unquote(self.path.split("?")[0].split("#")[0]))
         if not path.startswith(PUBLIC):
             self.send_error(404)
@@ -102,15 +101,14 @@ class Handler(SimpleHTTPRequestHandler):
             elif isinstance(message.get("c"), dict):
                 changed = {}
                 for key, indexes in message["c"].items():
-                    dig = key in DIG_KEYS  # 파인 단계: 칸 번호 + MAX_CELLS 에 저장
-                    if (key != "-" and key not in COLOR_KEYS and not dig) or not isinstance(indexes, list):
+                    if not KEY.match(key) or not isinstance(indexes, list):
                         continue
-                    valid = [i for i in indexes[:MAX_CELLS] if type(i) is int and 0 <= i < MAX_CELLS]
+                    valid = [i for i in indexes[:MAX_STATE] if type(i) is int and 0 <= i < MAX_STATE]
                     for i in valid:
-                        if key in ("-", "d0"):
-                            cells.pop(i + MAX_CELLS if dig else i, None)
+                        if key == ".":
+                            cells.pop(i, None)
                         else:
-                            cells[i + MAX_CELLS if dig else i] = key[-1]
+                            cells[i] = key
                     if valid:
                         changed[key] = valid
                 if changed:
@@ -127,8 +125,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
 
         q = queue.Queue()
-        with lock:  # 현재 그림을 보내는 동안 새 변경이 끼어들지 않게
-            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(MAX_CELLS * 2))}))
+        with lock:  # 현재 상태를 보내는 동안 새 변경이 끼어들지 않게
+            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(max(cells, default=-1) + 1))}))
             clients.append(q)
             broadcast_count()
         try:
@@ -202,7 +200,7 @@ def make_server(host, port):
 
 if __name__ == "__main__":
     server = make_server("0.0.0.0", PORT)
-    print("픽셀 그림판 멀티 서버 실행 중")
+    print("XDWorld-Multi 서버 실행 중")
     print(f"  나 : http://localhost:{PORT}{PAGE}?server=.")
     if not SHARE:
         for ip in lan_addresses():

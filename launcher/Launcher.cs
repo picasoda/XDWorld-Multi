@@ -252,7 +252,7 @@ class AppFiles
                     }
                     catch
                     {
-                        if (setup) throw;   // 설치기는 실행기가 꼭 있어야 함. 실행기는 그림판만 업데이트하고 계속
+                        if (setup) throw;   // 설치기는 실행기가 꼭 있어야 함. 실행기는 페이지만 업데이트하고 계속
                     }
                 }
 

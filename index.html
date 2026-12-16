@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>XDWorld 픽셀 그림판</title>
+<title>XDWorld Multi</title>
 <style>
 	#map { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
 	/* 도구줄: 흰 카드, 파란 주요 버튼, 연한 보조 버튼, 점선 상황별 버튼 */
@@ -28,8 +28,6 @@
 	#toolbar .outline, #roombar .outline { background: #fff; border-color: #dde3ec; }
 	#toolbar .dashed, #roombar .dashed { background: #fff; border: 1px dashed #c3ccd9; }
 	#toolbar .outline:hover, #roombar .outline:hover, #toolbar .dashed:hover, #roombar .dashed:hover { background: #f3f7fc; }
-	#toolbar button.color { width: 32px; padding: 0; border: 0; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.1); }
-	#toolbar button.selected { outline: 2px solid #2a8cff; outline-offset: 2px; }
 	#toolbar .toggle .sw { width: 30px; height: 18px; border-radius: 9px; background: #cfd6e0; position: relative; transition: background .15s; }
 	#toolbar .toggle .sw::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
 	#toolbar .toggle.on .sw { background: #1e88ff; }
@@ -62,47 +60,70 @@
 var ENGINE_ROOT = "xdworld/";   // XDWorld 엔진 2.33.1
 var VWORLD_KEY = "eza2eBBqd!Hmd!JQ45QpEpB~#Fb!EQBmeFDP4FEPDzb1dFg21I==";
 
+/* 함께 쓰는 상태: 글자 배열 (0-9 a-z, 빈 값 "."). 서버·통신은 "몇 번째 자리 = 어떤 글자"만 알고
+   뜻은 기능이 정함. 기능은 addPart(크기, 바뀔 때, 되돌릴 때) 로 뒤쪽 자리를 이어서 받음 (최대 STATE_MAX) */
+var STATE_MAX = 65536;
+var STATE_CHAR = /^[0-9a-z.]$/;
+var state = [];
+var parts = [];
+
+function addPart(size, onChange, onReset) {
+	var part = { start: state.length, size: size, onChange: onChange, onReset: onReset };
+	for (var i = 0; i < size; i++) state.push(".");
+	parts.push(part);
+	return part;
+}
+
+function getCell(pos) { return state[pos]; }
+
+function setCell(pos, ch) {
+	if (!STATE_CHAR.test(ch)) ch = ".";
+	if (pos < 0 || pos >= state.length || state[pos] === ch) return;
+	state[pos] = ch;
+	for (var k = 0; k < parts.length; k++) {
+		var p = parts[k];
+		if (pos >= p.start && pos < p.start + p.size) return p.onChange(pos - p.start, ch);
+	}
+}
+
+function clearCells() {
+	state.fill(".");
+	parts.forEach(function (p) { p.onReset(); });
+}
+
+/* ---------- 땅 파기 ----------
+   영역: CENTER 가운데 GRID × GRID 칸 (한 칸 CELL_METERS). 칸마다 파인 단계 0~DIG_LEVELS (자리 1개, 글자 "1"~)
+   바닥 = max(원래 땅 - 단계 × DIG_STEP, DIG_FLOOR) */
 var GRID = 64;                                   // 가로·세로 칸 수
 var CELL_METERS = 5;                             // 한 칸의 크기(m)
 var CENTER = { lon: 126.9226, lat: 37.5255 };    // 여의도공원 (평지)
-var COLORS = ["#000000", "#ffffff", "#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa"];
-
-// 한 칸의 크기를 경위도로 환산
 var CELL_LAT = CELL_METERS / 111320;
 var CELL_LON = CELL_METERS / (111320 * Math.cos(CENTER.lat * Math.PI / 180));
 var WEST = CENTER.lon - CELL_LON * GRID / 2;
 var NORTH = CENTER.lat + CELL_LAT * GRID / 2;
-
-var TEX = 1024;                                  // 지면에 붙일 이미지 크기(px)
-var TILE = TEX / GRID;                           // 한 칸의 이미지 크기(px)
-var LINE = 3;                                    // 격자선 굵기(px)
-
 var N = GRID * GRID;
-var cells = new Array(N).fill(null);   // 칸 번호(y * GRID + x) → 색
-var currentColor = COLORS[2]; // null 이면 지우개
-var digMode = false;         // true 면 클릭한 칸을 한 단계 팜
 
-/* 땅 파기: 칸마다 파인 단계(0~DIG_LEVELS). 바닥 = max(원래 땅 - 단계 × DIG_STEP, DIG_FLOOR)
-   주고받을 때는 칸 번호 N + i 로 색과 같은 길로 보냄 */
 var DIG_STEP = 2;            // 클릭 1번에 파이는 깊이(m)
 var DIG_LEVELS = 5;          // 최대 단계 → 원래 땅에서 최대 10m
 var DIG_FLOOR = 0;           // 이 해발 높이(m) 아래로는 못 팜
 var DIG_ANGLE = 60;          // 파인 곳 벽 경사(도)
-var digs = new Array(N).fill(0);
+var digMode = true;          // false 면 좌클릭이 원래대로 지도 이동
 var ground = null;           // 칸 가운데의 원래 땅 높이(해발 m). 첫 파기 전에 한 번에 잼
 var digEdits = [];           // 엔진 지형 편집 순서대로 칸 번호
 var digDirty = {}, digTimer = null;
-var fillMode = false;        // true 면 클릭한 영역을 한 번에 채움
-var paintMode = true;        // false 면 좌클릭이 원래대로 지도 이동
-var painting = false;
-var lastCell = null;
 
-var board, boardCtx;         // 격자와 칠한 색을 그리는 캔버스
-var upload, uploadCtx;       // 엔진에 넘길 때 방향을 맞추는 캔버스
-var plane, texturePointer;
-var redrawRequested = false;
+var digPart = addPart(N, function (i) {
+	digDirty[i] = true;
+	if (!digTimer) digTimer = setTimeout(renderDigs, 0);
+}, function () {
+	digDirty = {};
+	digEdits = [];
+	Module.getEditTerrain().clear();
+	Module.XDRenderData();
+});
 
-/* 멀티플레이 상태. mode: "" 혼자 / host 방장 / guest 참가자 / server 파이썬 서버 */
+function digLevel(i) { return Math.min(Number(state[digPart.start + i]) || 0, DIG_LEVELS); }
+
 var net = { online: false, mode: "", pending: {}, timer: null, status: null };
 /* ?server=주소 로 열면 그 파이썬 서버와 주고받음 (값이 . 이면 이 페이지를 연 서버) */
 var SERVER_PARAM = new URLSearchParams(location.search).get("server");
@@ -128,7 +149,6 @@ var Module = {
 		camera.setLocation(new Module.JSVector3D(CENTER.lon, CENTER.lat, 700));
 		camera.setTilt(90);   // 위에서 수직으로 내려다보기
 
-		createBoard();
 		createToolbar();
 		bindMouse();
 		connectNet();
@@ -142,91 +162,6 @@ window.onresize = function () {
 		Module.XDRenderData();
 	}
 };
-
-function createCanvas() {
-	var canvas = document.createElement("canvas");
-	canvas.width = canvas.height = TEX;
-	return canvas;
-}
-
-/* 그림판 전체를 이미지 1장으로 만들어 지면에 붙이기 */
-function createBoard() {
-	board = createCanvas();
-	boardCtx = board.getContext("2d");
-	upload = createCanvas();
-	uploadCtx = upload.getContext("2d", { willReadFrequently: true });
-	drawBoard();
-
-	var east = WEST + CELL_LON * GRID;
-	var south = NORTH - CELL_LAT * GRID;
-	var vertices = new Module.JSVec3Array();
-	[[WEST, NORTH], [WEST, south], [east, south], [east, NORTH]].forEach(function (c) {
-		vertices.push(new Module.JSVector3D(c[0], c[1], 30));
-	});
-	var parts = new Module.Collection();
-	parts.add(4);
-	var uv = new Module.JSVec2Array();
-	[[0, 0], [0, 1], [1, 1], [1, 0]].forEach(function (c) {
-		uv.push(new Module.JSVector2D(c[0], c[1]));
-	});
-
-	plane = Module.createPolygon("board");
-	plane.setTexturePlaneWithPixelData(vertices, parts, uv,
-		new Uint8Array(boardCtx.getImageData(0, 0, TEX, TEX).data.buffer),
-		new Module.JSSize2D(TEX, TEX), true);   // true: 지형 표면에 그리기
-	new Module.JSLayerList(true).createLayer("PIXEL_BOARD", Module.ELT_PLANE).addObject(plane, 0);
-
-	texturePointer = Module._malloc(TEX * TEX * 4);
-}
-
-function drawBoard() {
-	boardCtx.clearRect(0, 0, TEX, TEX);
-	cells.forEach(function (color, i) {
-		if (!color) return;
-		boardCtx.fillStyle = color;
-		boardCtx.fillRect((i % GRID) * TILE, Math.floor(i / GRID) * TILE, TILE, TILE);
-	});
-
-	boardCtx.fillStyle = "rgba(255, 255, 255, 0.7)";
-	for (var i = 0; i <= GRID; i++) {
-		var p = Math.min(i * TILE, TEX - LINE);
-		boardCtx.fillRect(p, 0, LINE, TEX);
-		boardCtx.fillRect(0, p, TEX, LINE);
-	}
-}
-
-/* 바뀐 그림을 지면에 반영. setTextureByte 는 대각선으로 뒤집혀 보이므로 미리 뒤집어서 넘김 */
-function updateTexture() {
-	redrawRequested = false;
-	drawBoard();
-
-	uploadCtx.setTransform(1, 0, 0, 1, 0, 0);
-	uploadCtx.clearRect(0, 0, TEX, TEX);
-	uploadCtx.setTransform(0, -1, -1, 0, TEX, TEX);
-	uploadCtx.drawImage(board, 0, 0);
-
-	Module.HEAPU8.set(uploadCtx.getImageData(0, 0, TEX, TEX).data, texturePointer);
-	plane.setTextureByte(texturePointer, TEX * TEX * 4, TEX, TEX, 0);
-	Module.XDRenderData();
-}
-
-/* 여러 칸이 한꺼번에 바뀌어도 화면 갱신은 한 프레임에 한 번만 */
-function requestRedraw() {
-	if (redrawRequested) return;
-	redrawRequested = true;
-	requestAnimationFrame(updateTexture);
-}
-
-function getCell(i) { return i < N ? cells[i] : digs[i - N]; }
-function setCell(i, v) { if (i < N) cells[i] = v; else setDig(i - N, v); }
-function clearCells() {
-	cells.fill(null);
-	digs.fill(0);
-	digDirty = {};
-	digEdits = [];
-	Module.getEditTerrain().clear();
-	Module.XDRenderData();
-}
 
 /* 원래 땅 높이를 모든 칸에서 잼. 지형이 아직 안 받아졌으면(0) false → 나중에 다시 */
 function measureGround() {
@@ -245,13 +180,6 @@ function maxDig(i) {
 	return Math.max(0, Math.min(DIG_LEVELS, Math.floor((ground[i] - DIG_FLOOR) / DIG_STEP)));
 }
 
-function setDig(i, level) {
-	if (digs[i] === level) return;
-	digs[i] = level;
-	digDirty[i] = true;
-	if (!digTimer) digTimer = setTimeout(renderDigs, 0);
-}
-
 /* 바뀐 칸만 지형 편집을 다시 만듦. 한 칸에 편집은 하나만 */
 function renderDigs(retried) {
 	digTimer = null;
@@ -264,17 +192,18 @@ function renderDigs(retried) {
 	Object.keys(digDirty).forEach(function (key) {
 		var i = Number(key), k = digEdits.indexOf(i);
 		if (k >= 0 && edit.removeAtIndex(k)) digEdits.splice(k, 1);
-		if (!digs[i]) return;
+		var level = digLevel(i);
+		if (!level) return;
 		var x = i % GRID, y = Math.floor(i / GRID);
 		var west = WEST + x * CELL_LON, north = NORTH - y * CELL_LAT;
-		var floor = Math.max(ground[i] - digs[i] * DIG_STEP, DIG_FLOOR);
+		var floor = Math.max(ground[i] - level * DIG_STEP, DIG_FLOOR);
 		if (edit.createBoundary(new Module.JSVector2D(west, north - CELL_LAT), new Module.JSVector2D(west + CELL_LON, north), floor, DIG_ANGLE)) digEdits.push(i);
 	});
 	digDirty = {};
 	if (!retried && edit.getEditCount() !== digEdits.length) {   // 순서가 어긋나면 전부 다시 (한 번만)
 		edit.clear();
 		digEdits = [];
-		digs.forEach(function (l, i) { if (l) digDirty[i] = true; });
+		for (var i = 0; i < N; i++) if (digLevel(i)) digDirty[i] = true;
 		if (Object.keys(digDirty).length) return renderDigs(true);
 	}
 	Module.XDRenderData();
@@ -282,61 +211,35 @@ function renderDigs(retried) {
 
 /* 한 칸 한 단계 파기. 한계면 그대로 */
 function digCell(x, y) {
-	var i = y * GRID + x;
-	if (!measureGround() || digs[i] >= maxDig(i)) return;
-	setDig(i, digs[i] + 1);
-	queueSend(N + i, digs[i]);
+	var i = y * GRID + x, level = digLevel(i);
+	if (!measureGround() || level >= maxDig(i)) return;
+	var pos = digPart.start + i, ch = String(level + 1);
+	setCell(pos, ch);
+	queueSend(pos, ch);
 }
 
-/* 한 칸 칠하기 (지우개면 지우기) */
-function paintCell(x, y) {
-	var i = y * GRID + x;
-	if (cells[i] === currentColor) return;
-	cells[i] = currentColor;
-	queueSend(i, currentColor);
-	requestRedraw();
-}
-
-/* 색 채우기: 클릭한 칸과 상하좌우로 이어진 같은 색 칸을 모두 바꿈 */
-function fillArea(x, y) {
-	var target = cells[y * GRID + x];
-	if (target === currentColor) return;
-
-	var stack = [[x, y]];
-	while (stack.length) {
-		var c = stack.pop();
-		if (c[0] < 0 || c[0] >= GRID || c[1] < 0 || c[1] >= GRID) continue;
-		var i = c[1] * GRID + c[0];
-		if (cells[i] !== target) continue;
-		cells[i] = currentColor;
-		queueSend(i, currentColor);
-		stack.push([c[0] + 1, c[1]], [c[0] - 1, c[1]], [c[0], c[1] + 1], [c[0], c[1] - 1]);
-	}
-	requestRedraw();
-}
-
+/* 전체 되돌리기 */
 function clearAll() {
 	clearCells();
 	if (net.online) {
 		net.pending = {};
 		postNet({ type: "clear" });
 	}
-	requestRedraw();
 }
 
 /* ---------- 멀티플레이 ----------
-   칠하면 내 화면에 바로 반영하고 0.05초마다 모아서 보냄. 방식은 3가지
-   - 방장(host)  : 방 코드로 방을 만들고 그림을 가짐. 참가자의 변경을 받아 모두에게 다시 보냄 (WebRTC P2P, 서버 없음)
+   바꾸면 내 화면에 바로 반영하고 0.15초 동안 모아서 보냄. 방식은 3가지
+   - 방장(host)  : 방 코드로 방을 만들고 상태를 가짐. 참가자의 변경을 받아 모두에게 다시 보냄 (WebRTC P2P, 서버 없음)
    - 참가자(guest): 방 코드로 방장에 접속
    - 서버(server): ?server= 주소의 파이썬 서버 사용 (P2P 가 막힌 환경용)
-   방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 칸을 동시에 칠해도 모두 같은 결과 */
+   방장·서버가 정한 순서대로 내 것을 포함한 모든 변경이 다시 오므로, 같은 자리를 동시에 바꿔도 모두 같은 결과 */
 var SUPABASE_URL = "https://cxgukkfubxpkpdfmcoww.supabase.co";                                 // Supabase 프로젝트 주소. 비어 있으면 PeerJS(P2P) 사용
 var SUPABASE_KEY = "sb_publishable_Lo1dSxQiUsbml0rtWrAG7g_dJd9GR-c";                                 // publishable 키 (sb_publishable_…, 공개용). secret 키는 넣지 말 것
 var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
 var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호 (표시용)
-var PROTOCOL = 3;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
+var PROTOCOL = 4;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
 var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
 var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
 var p2p = { peer: null, conns: [], conn: null, code: "", timer: null, lastSeen: 0 };
@@ -356,35 +259,28 @@ function flushNet() {
 	if (list.length) postNet({ c: encodeCells(list) });
 }
 
-/* 전송 형식: 색은 COLORS 번호, 지우개는 "-", 파인 단계는 "d" + 단계
-   변경 { c: { "2": [2000, 2001], "-": [5], "d3": [40] } } : 값별로 칸 번호를 묶음
-   전체 { s: "..2.." } : 색 N 글자 + 파인 단계 N 글자, 빈 칸·0단계는 "." */
+/* 전송 형식: 글자별로 자리 번호를 묶음
+   변경 { c: { "3": [2000, 2001], ".": [5] } }
+   전체 { s: "..3.." } : 상태 전체 (짧으면 나머지는 ".") */
 function encodeCells(list) {
 	var out = {};
-	list.forEach(function (c) {
-		var k = c[0] >= N ? "d" + c[1] : c[1] ? String(COLORS.indexOf(c[1])) : "-";
-		(out[k] = out[k] || []).push(c[0] >= N ? c[0] - N : c[0]);
-	});
+	list.forEach(function (c) { (out[c[1]] = out[c[1]] || []).push(c[0]); });
 	return out;
 }
 
 function decodeCells(groups) {
 	var list = [];
 	Object.keys(groups || {}).forEach(function (k) {
-		var dig = /^d[0-9]$/.test(k), value = dig ? Number(k.charAt(1)) : k === "-" ? null : COLORS[k];
-		if (value === undefined || (dig && value > DIG_LEVELS) || !Array.isArray(groups[k])) return;
-		groups[k].slice(0, N).forEach(function (i) {
-			if (i === (i | 0) && i >= 0 && i < N) list.push([dig ? N + i : i, value]);
+		if (!STATE_CHAR.test(k) || !Array.isArray(groups[k])) return;
+		groups[k].slice(0, state.length).forEach(function (i) {
+			if (i === (i | 0) && i >= 0 && i < state.length) list.push([i, k]);
 		});
 	});
 	return list;
 }
 
 function encodeSnapshot() {
-	var s = "";
-	for (var i = 0; i < N; i++) s += cells[i] ? COLORS.indexOf(cells[i]) : ".";
-	for (i = 0; i < N; i++) s += digs[i] || ".";
-	return s;
+	return state.join("");
 }
 
 function postNet(message) {
@@ -424,10 +320,7 @@ function roomLabel() {
 /* 방장·서버가 보낸 메시지를 내 화면에 반영 */
 function onNetMessage(m) {
 	if (typeof m.s === "string") {
-		for (var k = 0; k < N; k++) {
-			cells[k] = COLORS[m.s.charAt(k)] || null;
-			setDig(k, Math.min(Number(m.s.charAt(N + k)) || 0, DIG_LEVELS));   // 예전 저장(색만)이면 0
-		}
+		for (var k = 0; k < state.length; k++) setCell(k, m.s.charAt(k) || ".");
 		// 아직 안 보낸 내 변경은 다시 덮어씀
 		Object.keys(net.pending).forEach(function (i) { setCell(Number(i), net.pending[i]); });
 	} else if (m.c) {
@@ -438,9 +331,7 @@ function onNetMessage(m) {
 		clearCells();
 	} else if (m.type === "count") {
 		setStatus(roomLabel() + "접속 " + m.count + "명" + (net.mode === "server" ? " (서버)" : ""));
-		return;
 	}
-	requestRedraw();
 }
 
 /* ---------- 방장 ---------- */
@@ -454,7 +345,7 @@ function broadcastCount() {
 	onNetMessage(m);
 }
 
-/* 참가자(또는 내) 변경을 받아 그림에 반영하고 모두에게 다시 보냄. 받은 값은 검사함 */
+/* 참가자(또는 내) 변경을 받아 상태에 반영하고 모두에게 다시 보냄. 받은 값은 검사함 */
 function hostHandle(m, from) {
 	if (!m) return;
 	if (m.c) {
@@ -462,11 +353,9 @@ function hostHandle(m, from) {
 		if (!changed.length) return;
 		changed.forEach(function (c) { setCell(c[0], c[1]); });
 		relay({ c: encodeCells(changed) });
-		if (from) requestRedraw();
 	} else if (m.type === "clear") {
 		clearCells();
 		relay({ type: "clear" });
-		requestRedraw();
 	}
 }
 
@@ -662,7 +551,7 @@ function joinRoom(code) {
 				showVersionMismatch(m.version);
 				return;
 			}
-			if (!finished) {   // 방장이 첫 메시지(그림)를 보냈으면 접속 성공
+			if (!finished) {   // 방장이 첫 메시지(상태)를 보냈으면 접속 성공
 				finished = true;
 				clearTimeout(timer);
 				showDiag("");
@@ -699,9 +588,9 @@ function guestBeat() {
    - 입장하면 기다리지 않고 Supabase 로 바로 시작하고, 뒤에서 방장과 P2P 를 시도 (방장 peer id 는 Presence 로 전달)
    - ping 에 pong 이 오면 그 참가자만 P2P 로 갈아탐. 안 오면 Supabase 그대로. 끊기면 Supabase 로 복귀 (사람마다 따로)
    - 방장이 중심: P2P 참가자에게는 직접 뿌리고, Supabase 참가자 것은 DB 에서 받아 P2P 쪽에 전달
-   - 세이브: 방 1줄(4096글자 + rev, supabase.sql). Supabase 참가자가 있으면 바로, 모두 P2P 면 3초에 한 번,
+   - 세이브: 방 1줄(상태 글자열 + rev, supabase.sql). Supabase 참가자가 있으면 바로, 모두 P2P 면 3초에 한 번,
      방장 혼자면 저장 안 함 (누가 들어오거나 방장이 나갈 때 한 번에)
-   채널 2개: paint-who:코드 = 접속자·방장 확인(Presence), paint:코드 = 그림 변경 (P2P 참가자는 구독을 끊음) */
+   채널 2개: room-who:코드 = 접속자·방장 확인(Presence), room:코드 = 상태 변경 (P2P 참가자는 구독을 끊음) */
 var supa = {
 	client: null, who: null, data: null, removing: Promise.resolve(), host: false,
 	rev: 0, busy: false, queue: Promise.resolve(), syncing: false, again: false, awayTimer: null, beat: null,
@@ -765,7 +654,7 @@ function linkSend(message) {
 
 function supaLoadCells(room) {
 	supa.rev = room.rev;
-	onNetMessage({ s: room.cells });
+	onNetMessage({ s: room.state });
 	if (supa.host) {
 		Object.keys(supa.unsaved).forEach(function (i) { setCell(Number(i), supa.unsaved[i]); });
 		linkSend({ s: encodeSnapshot() });
@@ -779,7 +668,7 @@ function supaResync() {
 	}
 	supa.syncing = true;
 	var code = p2p.code;
-	supaCall("paint_get", { p_code: code }).then(function (room) {
+	supaCall("room_get", { p_code: code }).then(function (room) {
 		if (net.mode === "supa" && !supa.direct && p2p.code === code && room && room.rev >= supa.rev) supaLoadCells(room);
 	}).catch(function () {}).then(function () {
 		supa.syncing = false;
@@ -794,9 +683,9 @@ function subscribeData(code) {
 	// 같은 이름의 채널을 끊는 중이면 끝난 뒤에 다시 만듦
 	supa.removing.then(function () {
 		if (net.mode !== "supa" || p2p.code !== code || supa.data || supa.direct) return;
-		var ch = supa.client.channel("paint:" + code);
+		var ch = supa.client.channel("room:" + code);
 		supa.data = ch;
-		ch.on("broadcast", { event: "paint" }, function (msg) {
+		ch.on("broadcast", { event: "change" }, function (msg) {
 			if (supa.data !== ch) return;
 			var m = msg.payload || msg;
 			if (m.rev <= supa.rev) return;
@@ -835,7 +724,7 @@ function applyArgs(changes, clear) {
 function queueApply(args, onFail) {
 	// 보낸 순서대로 저장되게 하나씩 보냄
 	supa.queue = supa.queue.then(function () {
-		return supaCall("paint_apply", args);
+		return supaCall("room_apply", args);
 	}).catch(function (e) {
 		if (net.mode !== "supa" || p2p.code !== args.p_code) return;
 		setStatus(roomLabel() + "저장 실패: " + (e.message || e.code));
@@ -870,8 +759,7 @@ function hostApply(message) {
 	if (message.type === "clear") {
 		if (supa.guests === 0) {
 			// 혼자: 지운 칸을 저장할 변경으로만 남김 (서버엔 나중에 한 번에)
-			cells.forEach(function (c, i) { if (c !== null) supa.unsaved[i] = null; });
-			digs.forEach(function (l, i) { if (l) supa.unsaved[N + i] = 0; });
+			state.forEach(function (ch, i) { if (ch !== ".") supa.unsaved[i] = "."; });
 			clearCells();
 		} else {
 			clearCells();
@@ -889,7 +777,6 @@ function hostApply(message) {
 		linkSend({ c: encodeCells(list) });
 		scheduleSave();
 	}
-	requestRedraw();
 }
 
 function supaPost(message) {
@@ -1028,15 +915,15 @@ function supaStart(code, asHost) {
 
 	function create(attempt) {
 		var roomCode = makeCode();
-		var mine = encodeSnapshot();   // 혼자 그리던 그림이 있으면 그대로 방에 올림
-		return supaCall("paint_create", { p_code: roomCode, p_v: String(PROTOCOL), p_cells: mine, p_name: supa.newName }).then(function (ok) {
-			if (ok) return { code: roomCode, room: { rev: 0, cells: mine, name: supa.newName } };
+		var mine = encodeSnapshot();   // 혼자 하던 상태가 있으면 그대로 방에 올림
+		return supaCall("room_create", { p_code: roomCode, p_v: String(PROTOCOL), p_state: mine, p_name: supa.newName }).then(function (ok) {
+			if (ok) return { code: roomCode, room: { rev: 0, state: mine, name: supa.newName } };
 			if (attempt < 3) return create(attempt + 1);
 			throw new Error("빈 방 코드를 찾지 못했어요");
 		});
 	}
 	function find() {
-		return supaCall("paint_get", { p_code: code }).then(function (room) {
+		return supaCall("room_get", { p_code: code }).then(function (room) {
 			if (!room) {
 				fail("방을 찾을 수 없음: " + code);
 			} else {
@@ -1051,7 +938,7 @@ function supaStart(code, asHost) {
 		(code ? find() : create(0)).then(function (found) {
 			if (over || !found) return;
 			step("실시간 연결 중");
-			channel = supa.client.channel("paint-who:" + found.code);
+			channel = supa.client.channel("room-who:" + found.code);
 
 			function enter() {
 				end();
@@ -1122,13 +1009,13 @@ function supaStart(code, asHost) {
 	}, fail);
 }
 
-/* 방장이 창을 닫거나 나갈 때: 아직 안 쓴 그림을 저장 (keepalive 라 창이 닫혀도 전송됨) */
+/* 방장이 창을 닫거나 나갈 때: 아직 안 쓴 변경을 저장 (keepalive 라 창이 닫혀도 전송됨) */
 function saveOnLeave() {
 	Object.keys(net.pending).forEach(function (i) { supa.unsaved[i] = net.pending[i]; });
 	var list = unsavedList();
 	supa.unsaved = {};
 	if (!list.length) return;
-	fetch(SUPABASE_URL + "/rest/v1/rpc/paint_apply", {
+	fetch(SUPABASE_URL + "/rest/v1/rpc/room_apply", {
 		method: "POST",
 		keepalive: true,
 		headers: { "apikey": SUPABASE_KEY, "Content-Type": "application/json" },
@@ -1243,7 +1130,7 @@ function updateRoomUi() {
 /* 주소에 ?server= 가 있을 때만 파이썬 서버에 접속. 값이 . 이면 이 페이지를 연 서버 */
 function connectNet() {
 	if (!USE_SERVER) {
-		setStatus("혼자 그리기 · 방 만들기 또는 방 코드 입력");
+		setStatus("혼자");
 		return;
 	}
 	if (typeof EventSource === "undefined" || (location.protocol === "file:" && !NET_SERVER)) return;
@@ -1280,26 +1167,11 @@ function cellAt(event) {
 	return (x >= 0 && x < GRID && y >= 0 && y < GRID) ? { x: x, y: y } : null;
 }
 
-/* 이전 칸과 현재 칸 사이를 이어서 칠해, 빠르게 드래그해도 끊기지 않게 함 */
-function paintTo(cell) {
-	if (!cell) {
-		lastCell = null;
-		return;
-	}
-	var from = lastCell || cell;
-	var steps = Math.max(Math.abs(cell.x - from.x), Math.abs(cell.y - from.y), 1);
-	for (var i = 1; i <= steps; i++) {
-		paintCell(
-			Math.round(from.x + (cell.x - from.x) * i / steps),
-			Math.round(from.y + (cell.y - from.y) * i / steps));
-	}
-	lastCell = cell;
-}
-
-/* 좌클릭은 원래 지도 이동이므로, 그리기 모드에서는 엔진보다 먼저 가로챔.
+/* 좌클릭은 원래 지도 이동이므로, 파기 모드에서는 엔진보다 먼저 가로챔.
    우클릭(회전)과 휠(확대/축소)은 그대로 동작 */
 function bindMouse() {
 	var map = document.getElementById("map");
+	var down = false;
 
 	function intercept(event) {
 		event.preventDefault();
@@ -1307,44 +1179,31 @@ function bindMouse() {
 	}
 
 	window.addEventListener("mousedown", function (event) {
-		if (!paintMode || event.button !== 0 || !map.contains(event.target)) return;
+		if (!digMode || event.button !== 0 || !map.contains(event.target)) return;
 		intercept(event);
+		down = true;
 		var cell = cellAt(event);
-		if (digMode) {
-			if (cell) digCell(cell.x, cell.y);
-			return;
-		}
-		if (fillMode) {
-			if (cell) fillArea(cell.x, cell.y);
-			return;
-		}
-		painting = true;
-		lastCell = null;
-		paintTo(cell);
+		if (cell) digCell(cell.x, cell.y);
 	}, true);
 
 	window.addEventListener("mousemove", function (event) {
-		if (!painting) return;
-		intercept(event);
-		paintTo(cellAt(event));
+		if (down) intercept(event);
 	}, true);
 
 	window.addEventListener("mouseup", function (event) {
-		if (!painting || event.button !== 0) return;
+		if (!down || event.button !== 0) return;
 		intercept(event);
-		painting = false;
+		down = false;
 	}, true);
 }
 
 /* 도구줄 아이콘 (선 아이콘, 글자색을 따름) */
 var ICONS = {
-	eraser: '<path d="M7 21h10M5.5 13.5l6-6 6 6-5 5H8.5z"/><path d="M11.5 7.5l3-3 6 6-3 3"/>',
 	trash: '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/>',
 	plus: '<path d="M12 5v14M5 12h14"/>',
 	folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 	enter: '<path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M4 12h11M11 8l4 4-4 4"/>',
 	exit: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M9 12h11M16 8l4 4-4 4"/>',
-	shovel: '<path d="M14 3l7 7M17.5 6.5l-7 7"/><path d="M10.5 13.5l-2-2-4 4a2.5 2.5 0 0 0 3.5 3.5z"/>',
 	refresh: '<path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/>'
 };
 
@@ -1362,7 +1221,6 @@ function makeButton(label, cls, icon) {
 
 function createToolbar() {
 	var toolbar = document.getElementById("toolbar");
-	var tools = [];
 
 	function addButton(label, onClick, cls, icon) {
 		var button = makeButton(label, cls, icon);
@@ -1396,29 +1254,9 @@ function createToolbar() {
 		toolbar.appendChild(s);
 	}
 
-	function select(button, color, dig) {
-		tools.forEach(function (b) { b.classList.remove("selected"); });
-		button.classList.add("selected");
-		currentColor = color;
-		digMode = !!dig;
-	}
-
-	COLORS.forEach(function (color) {
-		var button = addButton("", function (b) { select(b, color); });
-		button.className = "color";
-		button.style.background = color;
-		button.title = color;
-		tools.push(button);
-		if (color === currentColor) button.classList.add("selected");
-	});
-
-	tools.push(addButton("지우개", function (b) { select(b, null); }, "outline", "eraser"));
-	tools.push(addButton("파기", function (b) { select(b, currentColor, true); }, "outline", "shovel"));
+	addToggle("파기", "지도 이동", digMode, function (on) { digMode = on; });
 	addSep();
-	addToggle("채우기", "채우기", fillMode, function (on) { fillMode = on; });
-	addToggle("그리기", "지도 이동", paintMode, function (on) { paintMode = on; });
-	addSep();
-	addButton("전체 지우기", clearAll, "dashed", "trash");
+	addButton("전체 되돌리기", clearAll, "dashed", "trash");
 
 	createRoomBar();
 }
