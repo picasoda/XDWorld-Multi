@@ -93,11 +93,12 @@ function clearCells() {
 
 /* ---------- 땅 파기 ----------
    찍은 곳마다 구덩이 1개 = 상태 "d" + id → "경도:위도:바닥:원래땅" (바닥·원래땅은 해발 m)
-   같은 곳을 또 찍으면 지금 높이에서 DIG_STEP 더 깊은 구덩이를 겹침.
-   겹친 곳은 엔진에서 나중 편집이 덮어쓰므로, 바닥이 높은(얕은) 것부터 적용 → 겹친 곳은 항상 더 깊은 쪽이 남음 */
+   엔진에는 구덩이마다가 아니라, 겹친 구덩이 무리마다 바닥 높이 단계별 윤곽 1개(조각마다 1개)로 그림.
+   겹친 곳은 엔진에서 나중 편집이 덮어쓰므로, 무리 안에서는 얕은 단계부터 적용 → 겹친 곳은 항상 더 깊은 쪽이 남음 */
 var CENTER = { lon: 126.9226, lat: 37.5255 };   // 처음 카메라 위치 (여의도공원)
-var DIG_RADIUS = 3;          // 구덩이 바닥 반지름(m). 둥근 바닥 (DIG_SIDES 각형)
-var DIG_SIDES = 24;
+var DIG_RADIUS = 3;          // 구덩이 바닥 반지름(m). 둥근 바닥
+var DIG_CELL = 1;            // 윤곽을 뽑는 격자 간격(m)
+var DIG_SNAP = 0.5;          // 바닥 높이 단위(m). 같은 단위의 바닥은 한 편집으로 합침
 var DIG_STEP = 2;            // 클릭 1번에 파이는 깊이(m)
 var DIG_MAX = 10;            // 원래 땅에서 최대 깊이(m)
 var DIG_FLOOR = 0;           // 이 해발 높이(m) 아래로는 못 팜
@@ -105,9 +106,12 @@ var DIG_ANGLE = 60;          // 벽 경사(도)
 var DIG_LIGHT = [205, 160, 105], DIG_DARK = [60, 38, 22];   // 바닥 색: 얕음 → DIG_MAX 깊이 (깊을수록 어둡게)
 var digMode = true;          // false 면 좌클릭이 원래대로 지도 이동
 var digs = {};               // id → { lon, lat, floor, base }
-var digOrder = [];           // 엔진 지형 편집 순서대로 id
 var digDirty = {};           // 엔진에 다시 반영할 id (새로 생김·바뀜·지워짐)
 var digTimer = null;
+var digOwner = {};           // id → 마지막으로 그린 무리 키
+var digGroups = {};          // 무리 키 → { ids, levels: 단계별 서명 (얕은 것부터) }
+var digEdits = [];           // 엔진 편집 순서대로 { g: 무리 키, lv: 단계 번호 }
+var digGroupSeq = 0;
 
 addPart("d", function (id, value) {
 	var p = value.split(":").map(Number);
@@ -117,8 +121,10 @@ addPart("d", function (id, value) {
 	if (!digTimer) digTimer = setTimeout(renderDigs, 0);
 }, function () {
 	digs = {};
-	digOrder = [];
 	digDirty = {};
+	digOwner = {};
+	digGroups = {};
+	digEdits = [];
 	Module.getEditTerrain().clear();
 	Module.XDRenderData();
 });
@@ -175,18 +181,106 @@ function digCovers(d, lon, lat) { return digDist(lon, lat, d.lon, d.lat) <= digR
 /* 두 구덩이가 (벽까지 포함해) 겹치는지 */
 function digOverlap(a, b) { return digDist(a.lon, a.lat, b.lon, b.lat) <= digReach(a) + digReach(b); }
 
-/* 구덩이 바닥 원 (경위도) */
-function digCircle(d) {
-	var points = new Module.JSVec3Array();
-	var mLat = DIG_RADIUS / 111320, mLon = DIG_RADIUS / (111320 * Math.cos(d.lat * Math.PI / 180));
-	for (var i = 0; i < DIG_SIDES; i++) {
-		var t = 2 * Math.PI * i / DIG_SIDES;
-		points.push(new Module.JSVector3D(d.lon + Math.cos(t) * mLon, d.lat + Math.sin(t) * mLat, 0));
+/* 바닥 높이를 DIG_SNAP 단위로 (같은 단위면 한 편집으로 합쳐짐) */
+function digSnap(f) { return Math.round(f / DIG_SNAP) * DIG_SNAP; }
+
+/* 마칭 스퀘어: 격자 값 v (> 0 이 안쪽)의 경계선을 닫힌 고리로 뽑음. 좌표는 격자 칸 단위.
+   안쪽을 왼쪽에 두고 도는 방향이라 바깥 경계는 반시계(넓이 > 0), 구멍은 시계 → 구멍은 버림(메움) */
+function digContours(v, nx, ny) {
+	var W = nx + 1, pts = {}, next = {};
+	function val(i, j) { return v[j * W + i]; }
+	for (var j = 0; j < ny; j++) {
+		for (var i = 0; i < nx; i++) {
+			var cs = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]];   // 반시계
+			var vs = cs.map(function (q) { return val(q[0], q[1]); });
+			var ins = vs.map(function (x) { return x > 0; });
+			if (ins[0] === ins[1] && ins[1] === ins[2] && ins[2] === ins[3]) continue;
+			var xs = [];   // 칸 둘레를 반시계로 돌며 만나는 경계점. out = 안→밖
+			for (var k = 0; k < 4; k++) {
+				var n = (k + 1) % 4;
+				if (ins[k] === ins[n]) continue;
+				var a = cs[k], b = cs[n];
+				var key = a[1] === b[1] ? "h" + Math.min(a[0], b[0]) + "," + a[1] : "v" + a[0] + "," + Math.min(a[1], b[1]);
+				if (!pts[key]) {
+					var t = vs[k] / (vs[k] - vs[n]);
+					pts[key] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+				}
+				xs.push({ key: key, out: ins[k] });
+			}
+			// 선분은 안→밖 점에서 밖→안 점으로. 안장점(4점)은 가운데 값으로 안쪽이 이어졌는지 정함
+			var joined = (vs[0] + vs[1] + vs[2] + vs[3]) / 4 > 0;
+			for (var p = 0; p < xs.length; p++) {
+				if (!xs[p].out) continue;
+				var q = xs.length === 2 ? xs[1 - p] : xs[(p + (joined ? 1 : 3)) % 4];
+				next[xs[p].key] = q.key;
+			}
+		}
 	}
-	return points;
+	var rings = [], used = {};
+	Object.keys(next).forEach(function (s) {
+		if (used[s]) return;
+		var ring = [], k = s;
+		while (!used[k] && next[k] !== undefined) {
+			used[k] = true;
+			var pt = pts[k], last = ring[ring.length - 1];
+			if (!last || Math.abs(pt[0] - last[0]) + Math.abs(pt[1] - last[1]) > 0.05) ring.push(pt);
+			k = next[k];
+		}
+		if (k !== s || ring.length < 3) return;
+		var area = 0;
+		for (var m = 0; m < ring.length; m++) {
+			var r1 = ring[m], r2 = ring[(m + 1) % ring.length];
+			area += r1[0] * r2[1] - r2[0] * r1[1];
+		}
+		if (area > 0.5) rings.push(ring);   // 반시계 = 바깥 경계 (넓이는 2배값, 칸 단위)
+	});
+	return rings;
 }
 
-/* 그림자가 없어서 깊이를 색으로 보여 줌. 색은 다음에 만드는 편집에 적용됨 (구덩이마다 따로) */
+/* 한 무리의 단계별 편집: 바닥 높이(DIG_SNAP 단위)마다 "그 높이 이하로 파인 바닥"을 합친 윤곽.
+   얕은 단계부터 돌려줌. sig 는 바뀌었는지 비교용 */
+function digLevels(ids) {
+	var list = ids.map(function (id) { return digs[id]; });
+	var lon0 = list[0].lon, lat0 = list[0].lat, c = DIG_CELL, R = DIG_RADIUS;
+	var mx = 111320 * Math.cos(lat0 * Math.PI / 180), my = 111320;
+	var ps = list.map(function (d) { return { x: (d.lon - lon0) * mx, y: (d.lat - lat0) * my, f: digSnap(d.floor), base: d.base }; });
+	var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+	ps.forEach(function (p) {
+		minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+		minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+	});
+	var pad = R + 3 * c, x0 = minX - pad, y0 = minY - pad;
+	var nx = Math.ceil((maxX + pad - x0) / c), ny = Math.ceil((maxY + pad - y0) / c), W = nx + 1;
+	var field = new Float32Array(W * (ny + 1)).fill(-1e9);   // 안쪽 > 0: 가장 가까운 바닥 원 안쪽 거리
+	var floors = ps.map(function (p) { return p.f; }).filter(function (f, i, a) { return a.indexOf(f) === i; }).sort(function (a, b) { return a - b; });
+	var out = [];
+	floors.forEach(function (f) {   // 깊은 것부터 원을 더해 감 → "f 이하" 합집합
+		var depth = 0;
+		ps.forEach(function (p) {
+			if (p.f !== f) return;
+			depth = Math.max(depth, p.base - f);
+			var reach = R + 2 * c;   // 경계 옆 칸까지 실제 값을 넣어야 보간이 맞음
+			var i1 = Math.max(0, Math.floor((p.x - reach - x0) / c)), i2 = Math.min(nx, Math.ceil((p.x + reach - x0) / c));
+			var j1 = Math.max(0, Math.floor((p.y - reach - y0) / c)), j2 = Math.min(ny, Math.ceil((p.y + reach - y0) / c));
+			for (var j = j1; j <= j2; j++) {
+				for (var i = i1; i <= i2; i++) {
+					var dx = x0 + i * c - p.x, dy = y0 + j * c - p.y;
+					var s = R - Math.sqrt(dx * dx + dy * dy);
+					if (s > field[j * W + i]) field[j * W + i] = s;
+				}
+			}
+		});
+		var rings = digContours(field, nx, ny).map(function (ring) {
+			return ring.map(function (q) {
+				return [+(lon0 + (x0 + q[0] * c) / mx).toFixed(7), +(lat0 + (y0 + q[1] * c) / my).toFixed(7)];
+			});
+		});
+		out.push({ floor: f, depth: depth, rings: rings, sig: f + "|" + depth.toFixed(2) + "|" + rings.join(";") });
+	});
+	return out.reverse();
+}
+
+/* 그림자가 없어서 깊이를 색으로 보여 줌. 색은 다음에 만드는 편집에 적용됨 (단계마다 따로) */
 function setDigColor(edit, depth) {
 	var t = Math.max(0, Math.min(depth / DIG_MAX, 1));
 	function mix(k) { return Math.round(DIG_LIGHT[k] + (DIG_DARK[k] - DIG_LIGHT[k]) * t); }
@@ -195,37 +289,98 @@ function setDigColor(edit, depth) {
 	edit.setEditFaceColor({ slope: new Module.JSColor(255, lift(r), lift(g), lift(b)), bottom: new Module.JSColor(255, r, g, b) });
 }
 
-/* 바뀐 구덩이만 엔진에 다시 반영.
-   겹친 곳은 나중 편집이 덮어쓰므로, 겹치는 구덩이끼리는 "얕은 것 → 깊은 것" 순서여야 함 (안 겹치면 순서 무관).
-   바뀐 구덩이와 그와 겹치는 더 깊은 구덩이(이어서 겹치는 것까지)만 빼고, 얕은 것부터 뒤에 다시 붙임 */
+/* 바뀐 구덩이가 속한 무리만 엔진에 다시 반영.
+   무리 = 벽까지 겹치는 구덩이끼리 이어진 묶음. 무리끼리는 안 겹치므로 편집 순서 무관.
+   무리 안 편집은 얕은 단계 → 깊은 단계 순서. 그대로인 무리면 처음 달라진 단계부터만 다시 만듦 */
 function renderDigs() {
 	digTimer = null;
 	var edit = Module.getEditTerrain();
-	var redo = {}, queue = Object.keys(digDirty);
+	var dirty = Object.keys(digDirty);
 	digDirty = {};
-	queue.forEach(function (id) { redo[id] = true; });
+
+	// 1. 다시 볼 구덩이: 바뀐 것 + 겹치는 것(이어서) + 그들이 속했던 무리 전체
+	var hit = {}, oldGroups = {}, queue = [], all = Object.keys(digs);
+	function add(id) {
+		if (hit[id]) return;
+		hit[id] = true;
+		var g = digOwner[id];
+		if (g && !oldGroups[g]) {
+			oldGroups[g] = true;
+			digGroups[g].ids.forEach(add);
+		}
+		if (digs[id]) queue.push(id);
+	}
+	dirty.forEach(add);
 	while (queue.length) {
 		var a = digs[queue.pop()];
-		if (!a) continue;
-		Object.keys(digs).forEach(function (id) {
-			if (!redo[id] && digs[id].floor < a.floor && digOverlap(a, digs[id])) {
-				redo[id] = true;
-				queue.push(id);
-			}
-		});
+		all.forEach(function (id) { if (!hit[id] && digOverlap(a, digs[id])) add(id); });
 	}
-	for (var i = digOrder.length - 1; i >= 0; i--) {
-		if (redo[digOrder[i]]) {
+
+	// 2. 새 무리로 나눔
+	var live = Object.keys(hit).filter(function (id) { return digs[id]; }), seen = {}, comps = [];
+	live.forEach(function (id) {
+		if (seen[id]) return;
+		seen[id] = true;
+		var comp = [id];
+		for (var k = 0; k < comp.length; k++) {
+			var d = digs[comp[k]];
+			live.forEach(function (j) {
+				if (!seen[j] && digOverlap(d, digs[j])) { seen[j] = true; comp.push(j); }
+			});
+		}
+		comps.push(comp);
+	});
+
+	// 3. 예전 무리 하나와 구성이 그대로(+새 구덩이)면 그 무리를 이어 씀
+	var keep = {}, plans = [];
+	comps.forEach(function (comp) {
+		var inComp = {}, owners = {};
+		comp.forEach(function (id) {
+			inComp[id] = true;
+			if (digOwner[id]) owners[digOwner[id]] = true;
+		});
+		var levels = digLevels(comp), keys = Object.keys(owners), g, from = 0;
+		if (keys.length === 1 && !keep[keys[0]] && digGroups[keys[0]].ids.every(function (id) { return inComp[id]; })) {
+			g = keys[0];
+			keep[g] = true;
+			var old = digGroups[g].levels;
+			while (from < old.length && from < levels.length && old[from] === levels[from].sig) from++;
+		} else {
+			g = "g" + (++digGroupSeq);
+		}
+		plans.push({ g: g, comp: comp, levels: levels, from: from });
+	});
+
+	// 4. 지울 편집: 이어 쓰는 무리는 달라진 단계부터, 나머지 예전 무리는 전부
+	var cut = {};
+	Object.keys(oldGroups).forEach(function (g) { cut[g] = 0; });
+	plans.forEach(function (p) { if (keep[p.g]) cut[p.g] = p.from; });
+	for (var i = digEdits.length - 1; i >= 0; i--) {
+		var e = digEdits[i];
+		if (e.g in cut && e.lv >= cut[e.g]) {
 			edit.removeAtIndex(i);
-			digOrder.splice(i, 1);
+			digEdits.splice(i, 1);
 		}
 	}
-	Object.keys(redo).filter(function (id) { return digs[id]; }).sort(function (a, b) {
-		return (digs[b].floor - digs[a].floor) || (a < b ? -1 : a > b ? 1 : 0);
-	}).forEach(function (id) {
-		var d = digs[id];
-		setDigColor(edit, d.base - d.floor);
-		if (edit.create(digCircle(d), d.floor, DIG_ANGLE)) digOrder.push(id);
+	Object.keys(oldGroups).forEach(function (g) {
+		if (keep[g]) return;
+		digGroups[g].ids.forEach(function (id) { if (digOwner[id] === g) delete digOwner[id]; });
+		delete digGroups[g];
+	});
+
+	// 5. 새로 만듦 (무리마다 얕은 단계부터 뒤에 붙임)
+	plans.forEach(function (p) {
+		p.comp.forEach(function (id) { digOwner[id] = p.g; });
+		digGroups[p.g] = { ids: p.comp, levels: p.levels.map(function (l) { return l.sig; }) };
+		for (var lv = p.from; lv < p.levels.length; lv++) {
+			var L = p.levels[lv];
+			setDigColor(edit, L.depth);
+			L.rings.forEach(function (ring) {
+				var pts = new Module.JSVec3Array();
+				ring.forEach(function (q) { pts.push(new Module.JSVector3D(q[0], q[1], 0)); });
+				if (edit.create(pts, L.floor, DIG_ANGLE)) digEdits.push({ g: p.g, lv: lv });
+			});
+		}
 	});
 	Module.XDRenderData();
 }
@@ -241,7 +396,7 @@ function digAt(lon, lat) {
 	if (inside) {
 		var d = digs[inside];
 		var here = Math.min(d.floor, Module.getMap().getTerrHeight(lon, lat) || d.floor);   // 다른 구덩이로 더 낮으면 그 높이 기준
-		var deeper = Math.max(here - DIG_STEP, d.base - DIG_MAX, DIG_FLOOR);
+		var deeper = Math.ceil(Math.max(here - DIG_STEP, d.base - DIG_MAX, DIG_FLOOR) / DIG_SNAP) * DIG_SNAP;   // 단위에 맞춤 (한계보다 깊어지지 않게 올림)
 		if (deeper > d.floor - 0.1) return;
 		var v = [d.lon.toFixed(7), d.lat.toFixed(7), deeper.toFixed(2), d.base.toFixed(2)].join(":");
 		setCell("d" + inside, v);
@@ -255,7 +410,7 @@ function digAt(lon, lat) {
 	Object.keys(digs).forEach(function (id) {
 		if (digCovers(digs[id], lon, lat)) base = Math.max(base, digs[id].base);
 	});
-	var floor = Math.max(now - DIG_STEP, base - DIG_MAX, DIG_FLOOR);
+	var floor = Math.ceil(Math.max(now - DIG_STEP, base - DIG_MAX, DIG_FLOOR) / DIG_SNAP) * DIG_SNAP;
 	if (floor > now - 0.1) return;
 	var key = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 	var value = [lon.toFixed(7), lat.toFixed(7), floor.toFixed(2), base.toFixed(2)].join(":");
