@@ -5,6 +5,10 @@
 <title>XDWorld Multi</title>
 <style>
 	#map { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+	/* 파기 모드 커서: 곡괭이 (끝 = 클릭 지점) */
+	body.dig #map, body.dig #map * {
+		cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cg fill='none' stroke-linecap='round'%3E%3Cpath d='M9 28L21 12' stroke='%23222' stroke-width='5'/%3E%3Cpath d='M9 28L21 12' stroke='%23a8692c' stroke-width='3'/%3E%3Cpath d='M4 9Q16 2 28 13' stroke='%23222' stroke-width='5'/%3E%3Cpath d='M4 9Q16 2 28 13' stroke='%23d3dae2' stroke-width='3'/%3E%3C/g%3E%3C/svg%3E") 4 9, crosshair !important;
+	}
 	/* 도구줄: 흰 카드, 파란 주요 버튼, 연한 보조 버튼, 점선 상황별 버튼 */
 	#toolbar, #roombar {
 		position: absolute; left: 12px; z-index: 10;
@@ -92,11 +96,13 @@ function clearCells() {
    같은 곳을 또 찍으면 지금 높이에서 DIG_STEP 더 깊은 구덩이를 겹침.
    겹친 곳은 엔진에서 나중 편집이 덮어쓰므로, 바닥이 높은(얕은) 것부터 적용 → 겹친 곳은 항상 더 깊은 쪽이 남음 */
 var CENTER = { lon: 126.9226, lat: 37.5255 };   // 처음 카메라 위치 (여의도공원)
-var DIG_RADIUS = 3;          // 구덩이 바닥 반폭(m). 바닥은 가로·세로 6m 정사각형
+var DIG_RADIUS = 3;          // 구덩이 바닥 반지름(m). 둥근 바닥 (DIG_SIDES 각형)
+var DIG_SIDES = 24;
 var DIG_STEP = 2;            // 클릭 1번에 파이는 깊이(m)
 var DIG_MAX = 10;            // 원래 땅에서 최대 깊이(m)
 var DIG_FLOOR = 0;           // 이 해발 높이(m) 아래로는 못 팜
 var DIG_ANGLE = 60;          // 벽 경사(도)
+var DIG_LIGHT = [205, 160, 105], DIG_DARK = [60, 38, 22];   // 바닥 색: 얕음 → DIG_MAX 깊이 (깊을수록 어둡게)
 var digMode = true;          // false 면 좌클릭이 원래대로 지도 이동
 var digs = {};               // id → { lon, lat, floor, base }
 var digOrder = [];           // 엔진 지형 편집 순서대로 id
@@ -157,14 +163,33 @@ window.onresize = function () {
 function digCovers(d, lon, lat) {
 	var reach = DIG_RADIUS + (d.base - d.floor) / Math.tan(DIG_ANGLE * Math.PI / 180);
 	var dx = (lon - d.lon) * 111320 * Math.cos(lat * Math.PI / 180), dy = (lat - d.lat) * 111320;
-	return Math.abs(dx) <= reach && Math.abs(dy) <= reach;
+	return dx * dx + dy * dy <= reach * reach;
+}
+
+/* 구덩이 바닥 원 (경위도) */
+function digCircle(d) {
+	var points = new Module.JSVec3Array();
+	var mLat = DIG_RADIUS / 111320, mLon = DIG_RADIUS / (111320 * Math.cos(d.lat * Math.PI / 180));
+	for (var i = 0; i < DIG_SIDES; i++) {
+		var t = 2 * Math.PI * i / DIG_SIDES;
+		points.push(new Module.JSVector3D(d.lon + Math.cos(t) * mLon, d.lat + Math.sin(t) * mLat, 0));
+	}
+	return points;
+}
+
+/* 그림자가 없어서 깊이를 색으로 보여 줌. 색은 다음에 만드는 편집에 적용됨 (구덩이마다 따로) */
+function setDigColor(edit, depth) {
+	var t = Math.max(0, Math.min(depth / DIG_MAX, 1));
+	function mix(k) { return Math.round(DIG_LIGHT[k] + (DIG_DARK[k] - DIG_LIGHT[k]) * t); }
+	function lift(v) { return Math.round(v + (255 - v) * 0.25); }   // 벽은 바닥보다 조금 밝게
+	var r = mix(0), g = mix(1), b = mix(2);
+	edit.setEditFaceColor({ slope: new Module.JSColor(255, lift(r), lift(g), lift(b)), bottom: new Module.JSColor(255, r, g, b) });
 }
 
 /* 엔진 편집 순서를 "바닥 높은 것 → 낮은 것" 으로 맞춤. 이미 맞는 앞부분은 두고 뒷부분만 다시 만듦 */
 function renderDigs(retried) {
 	digTimer = null;
 	var edit = Module.getEditTerrain();
-	edit.setEditFaceColor({ slope: new Module.JSColor(255, 140, 100, 60), bottom: new Module.JSColor(255, 105, 72, 42) });
 	var want = Object.keys(digs).sort(function (a, b) {
 		return (digs[b].floor - digs[a].floor) || (a < b ? -1 : a > b ? 1 : 0);
 	});
@@ -174,8 +199,8 @@ function renderDigs(retried) {
 	digOrder.length = k;
 	for (i = k; i < want.length; i++) {
 		var d = digs[want[i]];
-		var mLat = DIG_RADIUS / 111320, mLon = DIG_RADIUS / (111320 * Math.cos(d.lat * Math.PI / 180));
-		if (edit.createBoundary(new Module.JSVector2D(d.lon - mLon, d.lat - mLat), new Module.JSVector2D(d.lon + mLon, d.lat + mLat), d.floor, DIG_ANGLE)) digOrder.push(want[i]);
+		setDigColor(edit, d.base - d.floor);
+		if (edit.create(digCircle(d), d.floor, DIG_ANGLE)) digOrder.push(want[i]);
 	}
 	if (!retried && edit.getEditCount() !== digOrder.length) {   // 엔진과 어긋나면 전부 다시 (한 번만)
 		edit.clear();
@@ -1238,7 +1263,11 @@ function createToolbar() {
 		toolbar.appendChild(s);
 	}
 
-	addToggle("파기", "지도 이동", digMode, function (on) { digMode = on; });
+	addToggle("파기", "지도 이동", digMode, function (on) {
+		digMode = on;
+		document.body.classList.toggle("dig", on);
+	});
+	document.body.classList.toggle("dig", digMode);
 	addSep();
 	addButton("전체 되돌리기", clearAll, "dashed", "trash");
 
