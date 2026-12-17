@@ -14,5 +14,5 @@
 
 ## 문서 목록
 - [docs/project.md](docs/project.md) : 프로젝트 소개, 배포·저장소 규칙, 폴더 구조, 실행기(exe·bat), 실행 방법, 다음 할 일
-- [docs/dig.md](docs/dig.md) : 땅 파기 (클릭마다 파기, 깊이·해발 한계, 지형 편집 API, 좌클릭 가로채기)
+- [docs/dig.md](docs/dig.md) : 땅 파기 (1m 칸·곡괭이 레벨, 구역 저장 형식, 직사각형 그리기·카메라 근처만, 해발 한계, 지형 편집 API, 좌클릭 가로채기)
 - [docs/multiplayer.md](docs/multiplayer.md) : 범용 공유 상태(이름=값), 방 코드 멀티플레이(PeerJS P2P, Supabase), 버전 확인·업데이트, 서버 방식(`server.py`, `--share`, `?server=`)

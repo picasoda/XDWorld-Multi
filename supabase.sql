@@ -1,5 +1,5 @@
 -- XDWorld-Multi room storage: run in Supabase Dashboard > SQL Editor (safe to run again).
--- One row per room and one row per key. The shared state is key = value: key [0-9a-z_:-]{1,40}, value [0-9a-z.:_-]{0,200}.
+-- One row per room and one row per key. The shared state is key = value: key [0-9a-z_:-]{1,40}, value [0-9a-z.:_-]{0,2000}.
 -- The server only stores and relays key = value. What keys and values mean is decided by the page,
 -- so adding features to the page needs no change here.
 -- Clients cannot touch the table directly, only the functions below.
@@ -72,7 +72,7 @@ begin
   if exists (select 1 from jsonb_each(p_changes) e
              where e.key !~ '^[0-9a-z_:-]{1,40}$'
                 or jsonb_typeof(e.value) <> 'string'
-                or (e.value #>> '{}') !~ '^[0-9a-z.:_-]{0,200}$') then
+                or (e.value #>> '{}') !~ '^[0-9a-z.:_-]{0,2000}$') then
     raise exception 'bad changes';
   end if;
   delete from public.room_cells c

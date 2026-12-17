@@ -31,7 +31,7 @@ PUBLIC = ("/xdworld/", "/resource/", "/index.html")
 lock = threading.Lock()
 cells = {}        # 이름(str) → 값(str). 뜻은 index.html 이 정함
 KEY = re.compile(r"^[0-9a-z_:-]{1,40}$")
-VALUE = re.compile(r"^[0-9a-z.:_-]{0,200}$")
+VALUE = re.compile(r"^[0-9a-z.:_-]{0,2000}$")
 clients = []      # 접속자별 메시지 큐
 
 
