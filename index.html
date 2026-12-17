@@ -60,69 +60,59 @@
 var ENGINE_ROOT = "xdworld/";   // XDWorld 엔진 2.33.1
 var VWORLD_KEY = "eza2eBBqd!Hmd!JQ45QpEpB~#Fb!EQBmeFDP4FEPDzb1dFg21I==";
 
-/* 함께 쓰는 상태: 글자 배열 (0-9 a-z, 빈 값 "."). 서버·통신은 "몇 번째 자리 = 어떤 글자"만 알고
-   뜻은 기능이 정함. 기능은 addPart(크기, 바뀔 때, 되돌릴 때) 로 뒤쪽 자리를 이어서 받음 (최대 STATE_MAX) */
-var STATE_MAX = 65536;
-var STATE_CHAR = /^[0-9a-z.]$/;
-var state = [];
+/* 함께 쓰는 상태: 이름 = 값 (이름 [0-9a-z_:-] 40자, 값 [0-9a-z.:_-] 200자, 값 "" = 지움, 최대 STATE_MAX 개)
+   서버·통신·저장은 이름과 값만 알고 뜻은 기능이 정함. 기능은 addPart(이름 앞글자, 바뀔 때(나머지 이름, 값), 되돌릴 때) */
+var STATE_MAX = 20000;
+var KEY_RE = /^[0-9a-z_:-]{1,40}$/;
+var VALUE_RE = /^[0-9a-z.:_-]{0,200}$/;
+var state = {};
 var parts = [];
 
-function addPart(size, onChange, onReset) {
-	var part = { start: state.length, size: size, onChange: onChange, onReset: onReset };
-	for (var i = 0; i < size; i++) state.push(".");
-	parts.push(part);
-	return part;
+function addPart(prefix, onChange, onReset) {
+	parts.push({ prefix: prefix, onChange: onChange, onReset: onReset });
 }
 
-function getCell(pos) { return state[pos]; }
-
-function setCell(pos, ch) {
-	if (!STATE_CHAR.test(ch)) ch = ".";
-	if (pos < 0 || pos >= state.length || state[pos] === ch) return;
-	state[pos] = ch;
-	for (var k = 0; k < parts.length; k++) {
-		var p = parts[k];
-		if (pos >= p.start && pos < p.start + p.size) return p.onChange(pos - p.start, ch);
-	}
+function setCell(key, value) {
+	if (!KEY_RE.test(key) || typeof value !== "string" || !VALUE_RE.test(value)) return;
+	if ((state[key] || "") === value) return;
+	if (value) state[key] = value;
+	else delete state[key];
+	parts.forEach(function (p) {
+		if (key.indexOf(p.prefix) === 0) p.onChange(key.slice(p.prefix.length), value);
+	});
 }
 
 function clearCells() {
-	state.fill(".");
+	state = {};
 	parts.forEach(function (p) { p.onReset(); });
 }
 
 /* ---------- 땅 파기 ----------
-   영역: CENTER 가운데 GRID × GRID 칸 (한 칸 CELL_METERS). 칸마다 파인 단계 0~DIG_LEVELS (자리 1개, 글자 "1"~)
-   바닥 = max(원래 땅 - 단계 × DIG_STEP, DIG_FLOOR) */
-var GRID = 64;                                   // 가로·세로 칸 수
-var CELL_METERS = 5;                             // 한 칸의 크기(m)
-var CENTER = { lon: 126.9226, lat: 37.5255 };    // 여의도공원 (평지)
-var CELL_LAT = CELL_METERS / 111320;
-var CELL_LON = CELL_METERS / (111320 * Math.cos(CENTER.lat * Math.PI / 180));
-var WEST = CENTER.lon - CELL_LON * GRID / 2;
-var NORTH = CENTER.lat + CELL_LAT * GRID / 2;
-var N = GRID * GRID;
-
+   찍은 곳마다 구덩이 1개 = 상태 "d" + id → "경도:위도:바닥:원래땅" (바닥·원래땅은 해발 m)
+   같은 곳을 또 찍으면 지금 높이에서 DIG_STEP 더 깊은 구덩이를 겹침.
+   겹친 곳은 엔진에서 나중 편집이 덮어쓰므로, 바닥이 높은(얕은) 것부터 적용 → 겹친 곳은 항상 더 깊은 쪽이 남음 */
+var CENTER = { lon: 126.9226, lat: 37.5255 };   // 처음 카메라 위치 (여의도공원)
+var DIG_RADIUS = 3;          // 구덩이 바닥 반폭(m). 바닥은 가로·세로 6m 정사각형
 var DIG_STEP = 2;            // 클릭 1번에 파이는 깊이(m)
-var DIG_LEVELS = 5;          // 최대 단계 → 원래 땅에서 최대 10m
+var DIG_MAX = 10;            // 원래 땅에서 최대 깊이(m)
 var DIG_FLOOR = 0;           // 이 해발 높이(m) 아래로는 못 팜
-var DIG_ANGLE = 60;          // 파인 곳 벽 경사(도)
+var DIG_ANGLE = 60;          // 벽 경사(도)
 var digMode = true;          // false 면 좌클릭이 원래대로 지도 이동
-var ground = null;           // 칸 가운데의 원래 땅 높이(해발 m). 첫 파기 전에 한 번에 잼
-var digEdits = [];           // 엔진 지형 편집 순서대로 칸 번호
-var digDirty = {}, digTimer = null;
+var digs = {};               // id → { lon, lat, floor, base }
+var digOrder = [];           // 엔진 지형 편집 순서대로 id
+var digTimer = null;
 
-var digPart = addPart(N, function (i) {
-	digDirty[i] = true;
+addPart("d", function (id, value) {
+	var p = value.split(":").map(Number);
+	if (p.length === 4 && p.every(isFinite)) digs[id] = { lon: p[0], lat: p[1], floor: p[2], base: p[3] };
+	else delete digs[id];
 	if (!digTimer) digTimer = setTimeout(renderDigs, 0);
 }, function () {
-	digDirty = {};
-	digEdits = [];
+	digs = {};
+	digOrder = [];
 	Module.getEditTerrain().clear();
 	Module.XDRenderData();
 });
-
-function digLevel(i) { return Math.min(Number(state[digPart.start + i]) || 0, DIG_LEVELS); }
 
 var net = { online: false, mode: "", pending: {}, timer: null, status: null };
 /* ?server=주소 로 열면 그 파이썬 서버와 주고받음 (값이 . 이면 이 페이지를 연 서버) */
@@ -163,59 +153,52 @@ window.onresize = function () {
 	}
 };
 
-/* 원래 땅 높이를 모든 칸에서 잼. 지형이 아직 안 받아졌으면(0) false → 나중에 다시 */
-function measureGround() {
-	if (ground) return true;
-	var map = Module.getMap(), g = new Float64Array(N);
-	for (var i = 0; i < N; i++) {
-		g[i] = map.getTerrHeight(WEST + ((i % GRID) + 0.5) * CELL_LON, NORTH - (Math.floor(i / GRID) + 0.5) * CELL_LAT);
-		if (!g[i]) return false;
-	}
-	ground = g;
-	return true;
+/* 구덩이가 (lon, lat) 를 덮는지 (바닥 + 벽 경사가 닿는 범위) */
+function digCovers(d, lon, lat) {
+	var reach = DIG_RADIUS + (d.base - d.floor) / Math.tan(DIG_ANGLE * Math.PI / 180);
+	var dx = (lon - d.lon) * 111320 * Math.cos(lat * Math.PI / 180), dy = (lat - d.lat) * 111320;
+	return Math.abs(dx) <= reach && Math.abs(dy) <= reach;
 }
 
-/* 이 칸에서 팔 수 있는 최대 단계 (깊이 한계와 해발 한계 중 얕은 쪽) */
-function maxDig(i) {
-	return Math.max(0, Math.min(DIG_LEVELS, Math.floor((ground[i] - DIG_FLOOR) / DIG_STEP)));
-}
-
-/* 바뀐 칸만 지형 편집을 다시 만듦. 한 칸에 편집은 하나만 */
+/* 엔진 편집 순서를 "바닥 높은 것 → 낮은 것" 으로 맞춤. 이미 맞는 앞부분은 두고 뒷부분만 다시 만듦 */
 function renderDigs(retried) {
 	digTimer = null;
-	if (!measureGround()) {
-		digTimer = setTimeout(renderDigs, 1000);
-		return;
-	}
 	var edit = Module.getEditTerrain();
 	edit.setEditFaceColor({ slope: new Module.JSColor(255, 140, 100, 60), bottom: new Module.JSColor(255, 105, 72, 42) });
-	Object.keys(digDirty).forEach(function (key) {
-		var i = Number(key), k = digEdits.indexOf(i);
-		if (k >= 0 && edit.removeAtIndex(k)) digEdits.splice(k, 1);
-		var level = digLevel(i);
-		if (!level) return;
-		var x = i % GRID, y = Math.floor(i / GRID);
-		var west = WEST + x * CELL_LON, north = NORTH - y * CELL_LAT;
-		var floor = Math.max(ground[i] - level * DIG_STEP, DIG_FLOOR);
-		if (edit.createBoundary(new Module.JSVector2D(west, north - CELL_LAT), new Module.JSVector2D(west + CELL_LON, north), floor, DIG_ANGLE)) digEdits.push(i);
+	var want = Object.keys(digs).sort(function (a, b) {
+		return (digs[b].floor - digs[a].floor) || (a < b ? -1 : a > b ? 1 : 0);
 	});
-	digDirty = {};
-	if (!retried && edit.getEditCount() !== digEdits.length) {   // 순서가 어긋나면 전부 다시 (한 번만)
+	var k = 0;
+	while (k < digOrder.length && digOrder[k] === want[k]) k++;
+	for (var i = digOrder.length - 1; i >= k; i--) edit.removeAtIndex(i);
+	digOrder.length = k;
+	for (i = k; i < want.length; i++) {
+		var d = digs[want[i]];
+		var mLat = DIG_RADIUS / 111320, mLon = DIG_RADIUS / (111320 * Math.cos(d.lat * Math.PI / 180));
+		if (edit.createBoundary(new Module.JSVector2D(d.lon - mLon, d.lat - mLat), new Module.JSVector2D(d.lon + mLon, d.lat + mLat), d.floor, DIG_ANGLE)) digOrder.push(want[i]);
+	}
+	if (!retried && edit.getEditCount() !== digOrder.length) {   // 엔진과 어긋나면 전부 다시 (한 번만)
 		edit.clear();
-		digEdits = [];
-		for (var i = 0; i < N; i++) if (digLevel(i)) digDirty[i] = true;
-		if (Object.keys(digDirty).length) return renderDigs(true);
+		digOrder = [];
+		return renderDigs(true);
 	}
 	Module.XDRenderData();
 }
 
-/* 한 칸 한 단계 파기. 한계면 그대로 */
-function digCell(x, y) {
-	var i = y * GRID + x, level = digLevel(i);
-	if (!measureGround() || level >= maxDig(i)) return;
-	var pos = digPart.start + i, ch = String(level + 1);
-	setCell(pos, ch);
-	queueSend(pos, ch);
+/* 찍은 곳을 지금 높이에서 DIG_STEP 더 팜. 한계(원래 땅 - DIG_MAX, 해발 DIG_FLOOR)면 그대로 */
+function digAt(lon, lat) {
+	var now = Module.getMap().getTerrHeight(lon, lat);   // 파인 곳이면 파인 높이
+	if (!now) return;                                     // 지형을 아직 못 받음
+	var base = now;                                       // 원래 땅: 덮고 있는 구덩이가 있으면 그 기록값
+	Object.keys(digs).forEach(function (id) {
+		if (digCovers(digs[id], lon, lat)) base = Math.max(base, digs[id].base);
+	});
+	var floor = Math.max(now - DIG_STEP, base - DIG_MAX, DIG_FLOOR);
+	if (floor > now - 0.1) return;
+	var key = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+	var value = [lon.toFixed(7), lat.toFixed(7), floor.toFixed(2), base.toFixed(2)].join(":");
+	setCell(key, value);
+	queueSend(key, value);
 }
 
 /* 전체 되돌리기 */
@@ -239,48 +222,53 @@ var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
 var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호 (표시용)
-var PROTOCOL = 4;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
+var PROTOCOL = 5;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
 var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
 var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
 var p2p = { peer: null, conns: [], conn: null, code: "", timer: null, lastSeen: 0 };
 var roomUi = {};
 
-function queueSend(i, color) {
+function queueSend(key, value) {
 	if (!net.online) return;
-	net.pending[i] = color;
+	net.pending[key] = value;
 	// 첫 변경 후 0.15초 동안 바뀐 걸 한 번에 보냄. 원격 서버(무료 터널)는 요청 수가 많으면 느려지므로 더 크게 묶음
 	if (!net.timer) net.timer = setTimeout(flushNet, (net.mode === "server" && NET_SERVER) ? 200 : 150);
 }
 
 function flushNet() {
 	net.timer = null;
-	var list = Object.keys(net.pending).map(function (i) { return [Number(i), net.pending[i]]; });
+	var list = Object.keys(net.pending).map(function (k) { return [k, net.pending[k]]; });
 	net.pending = {};
 	if (list.length) postNet({ c: encodeCells(list) });
 }
 
-/* 전송 형식: 글자별로 자리 번호를 묶음
-   변경 { c: { "3": [2000, 2001], ".": [5] } }
-   전체 { s: "..3.." } : 상태 전체 (짧으면 나머지는 ".") */
+/* 전송 형식
+   변경 { c: { "이름": "값", "지운이름": "" } }
+   전체 { s: { "이름": "값", ... } } */
 function encodeCells(list) {
 	var out = {};
-	list.forEach(function (c) { (out[c[1]] = out[c[1]] || []).push(c[0]); });
+	list.forEach(function (c) { out[c[0]] = c[1]; });
 	return out;
 }
 
-function decodeCells(groups) {
+function decodeCells(obj) {
 	var list = [];
-	Object.keys(groups || {}).forEach(function (k) {
-		if (!STATE_CHAR.test(k) || !Array.isArray(groups[k])) return;
-		groups[k].slice(0, state.length).forEach(function (i) {
-			if (i === (i | 0) && i >= 0 && i < state.length) list.push([i, k]);
-		});
+	if (!obj || typeof obj !== "object" || Array.isArray(obj)) return list;
+	Object.keys(obj).slice(0, STATE_MAX).forEach(function (k) {
+		if (KEY_RE.test(k) && typeof obj[k] === "string" && VALUE_RE.test(obj[k])) list.push([k, obj[k]]);
 	});
 	return list;
 }
 
 function encodeSnapshot() {
-	return state.join("");
+	return JSON.parse(JSON.stringify(state));
+}
+
+/* 전체 상태로 바꿈: 없는 이름은 지우고 나머지는 덮어씀 */
+function loadSnapshot(s) {
+	var next = encodeCells(decodeCells(s));
+	Object.keys(state).forEach(function (k) { if (!(k in next)) setCell(k, ""); });
+	Object.keys(next).forEach(function (k) { setCell(k, next[k]); });
 }
 
 function postNet(message) {
@@ -319,10 +307,10 @@ function roomLabel() {
 
 /* 방장·서버가 보낸 메시지를 내 화면에 반영 */
 function onNetMessage(m) {
-	if (typeof m.s === "string") {
-		for (var k = 0; k < state.length; k++) setCell(k, m.s.charAt(k) || ".");
+	if (m.s && typeof m.s === "object") {
+		loadSnapshot(m.s);
 		// 아직 안 보낸 내 변경은 다시 덮어씀
-		Object.keys(net.pending).forEach(function (i) { setCell(Number(i), net.pending[i]); });
+		Object.keys(net.pending).forEach(function (k) { setCell(k, net.pending[k]); });
 	} else if (m.c) {
 		decodeCells(m.c).forEach(function (c) {
 			if (!(c[0] in net.pending)) setCell(c[0], c[1]);
@@ -656,7 +644,7 @@ function supaLoadCells(room) {
 	supa.rev = room.rev;
 	onNetMessage({ s: room.state });
 	if (supa.host) {
-		Object.keys(supa.unsaved).forEach(function (i) { setCell(Number(i), supa.unsaved[i]); });
+		Object.keys(supa.unsaved).forEach(function (k) { setCell(k, supa.unsaved[k]); });
 		linkSend({ s: encodeSnapshot() });
 	}
 }
@@ -733,7 +721,7 @@ function queueApply(args, onFail) {
 }
 
 function unsavedList() {
-	return Object.keys(supa.unsaved).map(function (i) { return [Number(i), supa.unsaved[i]]; });
+	return Object.keys(supa.unsaved).map(function (k) { return [k, supa.unsaved[k]]; });
 }
 
 function saveNow() {
@@ -759,7 +747,7 @@ function hostApply(message) {
 	if (message.type === "clear") {
 		if (supa.guests === 0) {
 			// 혼자: 지운 칸을 저장할 변경으로만 남김 (서버엔 나중에 한 번에)
-			state.forEach(function (ch, i) { if (ch !== ".") supa.unsaved[i] = "."; });
+			Object.keys(state).forEach(function (k) { supa.unsaved[k] = ""; });
 			clearCells();
 		} else {
 			clearCells();
@@ -844,7 +832,7 @@ function tryDirect(hostId) {
 			if (supa.peer !== peer || !m) return;
 			supa.lastSeen = Date.now();
 			if (!supa.direct) {
-				if (m.type !== "pong" || typeof m.s !== "string") return;
+				if (m.type !== "pong" || !m.s || typeof m.s !== "object") return;
 				supa.direct = conn;
 				unsubscribeData();
 				onNetMessage({ s: m.s });
@@ -1155,16 +1143,12 @@ function connectNet() {
 	source.onmessage = function (event) { onNetMessage(JSON.parse(event.data)); };
 }
 
-/* 화면 좌표 → 격자 칸. 격자 밖이면 null */
-function cellAt(event) {
+/* 화면 좌표 → 경위도. 지도 밖이면 null */
+function pointAt(event) {
 	var rect = document.getElementById("map").getBoundingClientRect();
 	var position = Module.getMap().ScreenToMapPointEX(
 		new Module.JSVector2D(event.clientX - rect.left, event.clientY - rect.top));
-	if (!position) return null;
-
-	var x = Math.floor((position.Longitude - WEST) / CELL_LON);
-	var y = Math.floor((NORTH - position.Latitude) / CELL_LAT);
-	return (x >= 0 && x < GRID && y >= 0 && y < GRID) ? { x: x, y: y } : null;
+	return position ? { lon: position.Longitude, lat: position.Latitude } : null;
 }
 
 /* 좌클릭은 원래 지도 이동이므로, 파기 모드에서는 엔진보다 먼저 가로챔.
@@ -1182,8 +1166,8 @@ function bindMouse() {
 		if (!digMode || event.button !== 0 || !map.contains(event.target)) return;
 		intercept(event);
 		down = true;
-		var cell = cellAt(event);
-		if (cell) digCell(cell.x, cell.y);
+		var p = pointAt(event);
+		if (p) digAt(p.lon, p.lat);
 	}, true);
 
 	window.addEventListener("mousemove", function (event) {

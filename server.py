@@ -25,12 +25,13 @@ SHARE = "--share" in sys.argv
 PORT = int(ARGS[0]) if ARGS else 8770
 ROOT = os.path.abspath(os.path.dirname(__file__))
 PAGE = "/index.html"
-MAX_STATE = 65536  # 상태 글자 수 상한 (supabase.sql 과 같음)
+MAX_STATE = 20000  # 상태 항목 수 상한 (supabase.sql 과 같음)
 PUBLIC = ("/xdworld/", "/resource/", "/index.html")
 
 lock = threading.Lock()
-cells = {}        # 자리 번호(int) → 글자(str). 뜻은 index.html 이 정함
-KEY = re.compile(r"^[0-9a-z.]$")
+cells = {}        # 이름(str) → 값(str). 뜻은 index.html 이 정함
+KEY = re.compile(r"^[0-9a-z_:-]{1,40}$")
+VALUE = re.compile(r"^[0-9a-z.:_-]{0,200}$")
 clients = []      # 접속자별 메시지 큐
 
 
@@ -100,17 +101,16 @@ class Handler(SimpleHTTPRequestHandler):
                 broadcast({"type": "clear"})
             elif isinstance(message.get("c"), dict):
                 changed = {}
-                for key, indexes in message["c"].items():
-                    if not KEY.match(key) or not isinstance(indexes, list):
+                for key, value in message["c"].items():
+                    if not KEY.match(key) or not isinstance(value, str) or not VALUE.match(value):
                         continue
-                    valid = [i for i in indexes[:MAX_STATE] if type(i) is int and 0 <= i < MAX_STATE]
-                    for i in valid:
-                        if key == ".":
-                            cells.pop(i, None)
-                        else:
-                            cells[i] = key
-                    if valid:
-                        changed[key] = valid
+                    if value == "":
+                        cells.pop(key, None)
+                    elif key in cells or len(cells) < MAX_STATE:
+                        cells[key] = value
+                    else:
+                        continue
+                    changed[key] = value
                 if changed:
                     broadcast({"c": changed})
 
@@ -126,7 +126,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         q = queue.Queue()
         with lock:  # 현재 상태를 보내는 동안 새 변경이 끼어들지 않게
-            q.put(json.dumps({"s": "".join(cells.get(i, ".") for i in range(max(cells, default=-1) + 1))}))
+            q.put(json.dumps({"s": cells}))
             clients.append(q)
             broadcast_count()
         try:
