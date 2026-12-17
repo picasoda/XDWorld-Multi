@@ -106,16 +106,19 @@ var DIG_LIGHT = [205, 160, 105], DIG_DARK = [60, 38, 22];   // 바닥 색: 얕�
 var digMode = true;          // false 면 좌클릭이 원래대로 지도 이동
 var digs = {};               // id → { lon, lat, floor, base }
 var digOrder = [];           // 엔진 지형 편집 순서대로 id
+var digDirty = {};           // 엔진에 다시 반영할 id (새로 생김·바뀜·지워짐)
 var digTimer = null;
 
 addPart("d", function (id, value) {
 	var p = value.split(":").map(Number);
 	if (p.length === 4 && p.every(isFinite)) digs[id] = { lon: p[0], lat: p[1], floor: p[2], base: p[3] };
 	else delete digs[id];
+	digDirty[id] = true;
 	if (!digTimer) digTimer = setTimeout(renderDigs, 0);
 }, function () {
 	digs = {};
 	digOrder = [];
+	digDirty = {};
 	Module.getEditTerrain().clear();
 	Module.XDRenderData();
 });
@@ -160,11 +163,17 @@ window.onresize = function () {
 };
 
 /* 구덩이가 (lon, lat) 를 덮는지 (바닥 + 벽 경사가 닿는 범위) */
-function digCovers(d, lon, lat) {
-	var reach = DIG_RADIUS + (d.base - d.floor) / Math.tan(DIG_ANGLE * Math.PI / 180);
-	var dx = (lon - d.lon) * 111320 * Math.cos(lat * Math.PI / 180), dy = (lat - d.lat) * 111320;
-	return dx * dx + dy * dy <= reach * reach;
+function digReach(d) { return DIG_RADIUS + (d.base - d.floor) / Math.tan(DIG_ANGLE * Math.PI / 180); }
+
+function digDist(lon1, lat1, lon2, lat2) {
+	var dx = (lon1 - lon2) * 111320 * Math.cos(lat1 * Math.PI / 180), dy = (lat1 - lat2) * 111320;
+	return Math.sqrt(dx * dx + dy * dy);
 }
+
+function digCovers(d, lon, lat) { return digDist(lon, lat, d.lon, d.lat) <= digReach(d); }
+
+/* 두 구덩이가 (벽까지 포함해) 겹치는지 */
+function digOverlap(a, b) { return digDist(a.lon, a.lat, b.lon, b.lat) <= digReach(a) + digReach(b); }
 
 /* 구덩이 바닥 원 (경위도) */
 function digCircle(d) {
@@ -186,32 +195,60 @@ function setDigColor(edit, depth) {
 	edit.setEditFaceColor({ slope: new Module.JSColor(255, lift(r), lift(g), lift(b)), bottom: new Module.JSColor(255, r, g, b) });
 }
 
-/* 엔진 편집 순서를 "바닥 높은 것 → 낮은 것" 으로 맞춤. 이미 맞는 앞부분은 두고 뒷부분만 다시 만듦 */
-function renderDigs(retried) {
+/* 바뀐 구덩이만 엔진에 다시 반영.
+   겹친 곳은 나중 편집이 덮어쓰므로, 겹치는 구덩이끼리는 "얕은 것 → 깊은 것" 순서여야 함 (안 겹치면 순서 무관).
+   바뀐 구덩이와 그와 겹치는 더 깊은 구덩이(이어서 겹치는 것까지)만 빼고, 얕은 것부터 뒤에 다시 붙임 */
+function renderDigs() {
 	digTimer = null;
 	var edit = Module.getEditTerrain();
-	var want = Object.keys(digs).sort(function (a, b) {
+	var redo = {}, queue = Object.keys(digDirty);
+	digDirty = {};
+	queue.forEach(function (id) { redo[id] = true; });
+	while (queue.length) {
+		var a = digs[queue.pop()];
+		if (!a) continue;
+		Object.keys(digs).forEach(function (id) {
+			if (!redo[id] && digs[id].floor < a.floor && digOverlap(a, digs[id])) {
+				redo[id] = true;
+				queue.push(id);
+			}
+		});
+	}
+	for (var i = digOrder.length - 1; i >= 0; i--) {
+		if (redo[digOrder[i]]) {
+			edit.removeAtIndex(i);
+			digOrder.splice(i, 1);
+		}
+	}
+	Object.keys(redo).filter(function (id) { return digs[id]; }).sort(function (a, b) {
 		return (digs[b].floor - digs[a].floor) || (a < b ? -1 : a > b ? 1 : 0);
-	});
-	var k = 0;
-	while (k < digOrder.length && digOrder[k] === want[k]) k++;
-	for (var i = digOrder.length - 1; i >= k; i--) edit.removeAtIndex(i);
-	digOrder.length = k;
-	for (i = k; i < want.length; i++) {
-		var d = digs[want[i]];
+	}).forEach(function (id) {
+		var d = digs[id];
 		setDigColor(edit, d.base - d.floor);
-		if (edit.create(digCircle(d), d.floor, DIG_ANGLE)) digOrder.push(want[i]);
-	}
-	if (!retried && edit.getEditCount() !== digOrder.length) {   // 엔진과 어긋나면 전부 다시 (한 번만)
-		edit.clear();
-		digOrder = [];
-		return renderDigs(true);
-	}
+		if (edit.create(digCircle(d), d.floor, DIG_ANGLE)) digOrder.push(id);
+	});
 	Module.XDRenderData();
 }
 
 /* 찍은 곳을 지금 높이에서 DIG_STEP 더 팜. 한계(원래 땅 - DIG_MAX, 해발 DIG_FLOOR)면 그대로 */
 function digAt(lon, lat) {
+	// 기존 구덩이 바닥 안을 찍으면 그 구덩이를 더 팜 (한 자리에 편집 1개)
+	var inside = null, best = Infinity;
+	Object.keys(digs).forEach(function (id) {
+		var dist = digDist(lon, lat, digs[id].lon, digs[id].lat);
+		if (dist <= DIG_RADIUS && dist < best) { best = dist; inside = id; }
+	});
+	if (inside) {
+		var d = digs[inside];
+		var here = Math.min(d.floor, Module.getMap().getTerrHeight(lon, lat) || d.floor);   // 다른 구덩이로 더 낮으면 그 높이 기준
+		var deeper = Math.max(here - DIG_STEP, d.base - DIG_MAX, DIG_FLOOR);
+		if (deeper > d.floor - 0.1) return;
+		var v = [d.lon.toFixed(7), d.lat.toFixed(7), deeper.toFixed(2), d.base.toFixed(2)].join(":");
+		setCell("d" + inside, v);
+		queueSend("d" + inside, v);
+		return;
+	}
+
 	var now = Module.getMap().getTerrHeight(lon, lat);   // 파인 곳이면 파인 높이
 	if (!now) return;                                     // 지형을 아직 못 받음
 	var base = now;                                       // 원래 땅: 덮고 있는 구덩이가 있으면 그 기록값
