@@ -13,6 +13,8 @@
 - 칸 하나 = `Module.getEditTerrain().createBoundary(JSVector2D 남서, JSVector2D 북동, 바닥 해발 높이, DIG_ANGLE 60)`. 높이는 깊이가 아니라 해발값
 - 원래 땅 높이: 첫 파기 전에 모든 칸 가운데를 `getMap().getTerrHeight(경도, 위도)` 로 한 번에 잼 (편집 전 값). 0 이 섞이면(지형 아직 안 받음) 1초 뒤 다시
 - 한 칸에 편집 1개: 다시 팔 때 `removeAtIndex(순서)` 후 새로 만듦. `getEditCount()` 가 내 목록과 다르면 `clear()` 후 전부 다시
+- 편집 뒤 높이 읽기: `getTerrHeight`·`getTerrHeightFast`·`getLonLatHeight` 모두 파인 바닥 높이를 돌려줌 → 원래 땅 높이는 편집 뒤에는 못 읽음. 처음 잰 값을 따로 기억해야 함 (2.33)
+- 겹친 편집: 나중에 만든 편집이 이김. 얕은 편집을 나중에 겹치면 깊은 곳이 다시 메워짐. 바닥이 땅보다 높은 곳은 흙을 쌓음(성토) (2.33)
 - 색: `setEditFaceColor({ slope, bottom })` 흙색
 - 참고 샘플: 샌드박스 `analysis_terrain_edit`
 
