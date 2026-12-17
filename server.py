@@ -2,7 +2,7 @@
 
 - 프로젝트 폴더 전체를 정적 파일로 제공 (엔진 경로 그대로 사용)
 - GET  /paint/events : 실시간 수신 (Server-Sent Events). 접속하면 현재 상태 전체를 먼저 보냄
-- POST /paint/send   : 바뀐 자리 / 전체 되돌리기 전송 → 서버가 순서를 정해 모두에게 전달
+- POST /paint/send   : 바뀐 자리 전송 → 서버가 순서를 정해 모두에게 전달
 
 실행: python server.py [포트] [--share]
   --share : localhost.run 으로 인터넷 링크를 만들어 출력 (Windows 기본 ssh 사용, 설치 없음)
@@ -96,10 +96,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         with lock:
-            if message.get("type") == "clear":
-                cells.clear()
-                broadcast({"type": "clear"})
-            elif isinstance(message.get("c"), dict):
+            if isinstance(message.get("c"), dict):
                 changed = {}
                 for key, value in message["c"].items():
                     if not KEY.match(key) or not isinstance(value, str) or not VALUE.match(value):

@@ -65,15 +65,15 @@ var ENGINE_ROOT = "xdworld/";   // XDWorld 엔진 2.33.1
 var VWORLD_KEY = "eza2eBBqd!Hmd!JQ45QpEpB~#Fb!EQBmeFDP4FEPDzb1dFg21I==";
 
 /* 함께 쓰는 상태: 이름 = 값 (이름 [0-9a-z_:-] 40자, 값 [0-9a-z.:_-] 200자, 값 "" = 지움, 최대 STATE_MAX 개)
-   서버·통신·저장은 이름과 값만 알고 뜻은 기능이 정함. 기능은 addPart(이름 앞글자, 바뀔 때(나머지 이름, 값), 되돌릴 때) */
+   서버·통신·저장은 이름과 값만 알고 뜻은 기능이 정함. 기능은 addPart(이름 앞글자, 바뀔 때(나머지 이름, 값)) */
 var STATE_MAX = 20000;
 var KEY_RE = /^[0-9a-z_:-]{1,40}$/;
 var VALUE_RE = /^[0-9a-z.:_-]{0,200}$/;
 var state = {};
 var parts = [];
 
-function addPart(prefix, onChange, onReset) {
-	parts.push({ prefix: prefix, onChange: onChange, onReset: onReset });
+function addPart(prefix, onChange) {
+	parts.push({ prefix: prefix, onChange: onChange });
 }
 
 function setCell(key, value) {
@@ -84,11 +84,6 @@ function setCell(key, value) {
 	parts.forEach(function (p) {
 		if (key.indexOf(p.prefix) === 0) p.onChange(key.slice(p.prefix.length), value);
 	});
-}
-
-function clearCells() {
-	state = {};
-	parts.forEach(function (p) { p.onReset(); });
 }
 
 /* ---------- 땅 파기 ----------
@@ -138,18 +133,6 @@ addPart("d", function (id, value) {
 	if (old && (!d || d.lon !== old.lon || d.lat !== old.lat || d.floor > old.floor)) digFull = true;
 	else if (d) digNew[id] = true;
 	if (!digTimer) digTimer = setTimeout(renderDigs, DIG_BATCH);
-}, function () {
-	clearTimeout(digTimer);
-	digTimer = null;
-	digs = Object.create(null);
-	digCells = Object.create(null);
-	digNew = Object.create(null);
-	digFull = false;
-	digQueue = [];
-	digDone = 0;
-	digDeepest = 0;
-	Module.getEditTerrain().clear();
-	Module.XDRenderData();
 });
 
 var net = { online: false, mode: "", pending: {}, timer: null, status: null };
@@ -533,15 +516,6 @@ function digAt(lon, lat) {
 	queueSend(key, value);
 }
 
-/* 전체 되돌리기 */
-function clearAll() {
-	clearCells();
-	if (net.online) {
-		net.pending = {};
-		postNet({ type: "clear" });
-	}
-}
-
 /* ---------- 멀티플레이 ----------
    바꾸면 내 화면에 바로 반영하고 0.15초 동안 모아서 보냄. 방식은 3가지
    - 방장(host)  : 방 코드로 방을 만들고 상태를 가짐. 참가자의 변경을 받아 모두에게 다시 보냄 (WebRTC P2P, 서버 없음)
@@ -554,7 +528,7 @@ var ROOM_PREFIX = "xdmulti-";
 var ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";   // 헷갈리는 0 O 1 I 제외
 var JOIN_TIMEOUT = 15000;                              // 방 접속 제한 시간(ms)
 var APP_VERSION = "dev";                               // 실행기가 알려 주는 깃 커밋 번호 (표시용)
-var PROTOCOL = 5;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
+var PROTOCOL = 6;                                      // 주고받는 형식 번호. 형식이 바뀔 때만 올림. 다르면 접속 거부
 var HEARTBEAT = 3000;                                  // 살아 있다는 신호를 보내는 간격(ms)
 var DEAD_AFTER = 10000;                                // 이 시간 동안 신호가 없으면 나간 것으로 봄(ms)
 var p2p = { peer: null, conns: [], conn: null, code: "", timer: null, lastSeen: 0 };
@@ -649,8 +623,6 @@ function onNetMessage(m) {
 		decodeCells(m.c).forEach(function (c) {
 			if (!(c[0] in net.pending)) setCell(c[0], c[1]);
 		});
-	} else if (m.type === "clear") {
-		clearCells();
 	} else if (m.type === "count") {
 		setStatus(roomLabel() + "접속 " + m.count + "명" + (net.mode === "server" ? " (서버)" : ""));
 	}
@@ -675,9 +647,6 @@ function hostHandle(m, from) {
 		if (!changed.length) return;
 		changed.forEach(function (c) { setCell(c[0], c[1]); });
 		relay({ c: encodeCells(changed) });
-	} else if (m.type === "clear") {
-		clearCells();
-		relay({ type: "clear" });
 	}
 }
 
@@ -1014,11 +983,6 @@ function subscribeData(code) {
 			if (m.rev <= supa.rev) return;
 			if (m.rev !== supa.rev + 1) return supaResync();
 			supa.rev = m.rev;
-			if (m.clear) {
-				onNetMessage({ type: "clear" });
-				if (supa.host) linkSend({ type: "clear" });
-				return;
-			}
 			var list = decodeCells(m.c);
 			if (supa.host) {
 				list = list.filter(function (c) { return !(c[0] in supa.unsaved) && !(c[0] in net.pending); });
@@ -1040,8 +1004,8 @@ function unsubscribeData() {
 	if (ch) supa.removing = supa.client.removeChannel(ch).catch(function () {});
 }
 
-function applyArgs(changes, clear) {
-	return { p_code: p2p.code, p_changes: changes, p_clear: clear };
+function applyArgs(changes) {
+	return { p_code: p2p.code, p_changes: changes, p_clear: false };
 }
 
 function queueApply(args, onFail) {
@@ -1065,7 +1029,7 @@ function saveNow() {
 	var list = unsavedList();
 	if (!list.length) return;
 	supa.unsaved = {};
-	queueApply(applyArgs(encodeCells(list), false), function () {
+	queueApply(applyArgs(encodeCells(list)), function () {
 		list.forEach(function (c) { if (!(c[0] in supa.unsaved)) supa.unsaved[c[0]] = c[1]; });
 		scheduleSave();
 	});
@@ -1078,18 +1042,7 @@ function scheduleSave() {
 
 /* 방장: 내 변경 또는 P2P 참가자의 변경 */
 function hostApply(message) {
-	if (message.type === "clear") {
-		if (supa.guests === 0) {
-			// 혼자: 지운 칸을 저장할 변경으로만 남김 (서버엔 나중에 한 번에)
-			Object.keys(state).forEach(function (k) { supa.unsaved[k] = ""; });
-			clearCells();
-		} else {
-			clearCells();
-			supa.unsaved = {};
-			linkSend({ type: "clear" });
-			queueApply(applyArgs(null, true));
-		}
-	} else if (message.c) {
+	if (message.c) {
 		var list = decodeCells(message.c);
 		if (!list.length) return;
 		list.forEach(function (c) {
@@ -1102,10 +1055,10 @@ function hostApply(message) {
 }
 
 function supaPost(message) {
-	if (!message.c && message.type !== "clear") return;
+	if (!message.c) return;
 	if (supa.host) hostApply(message);
 	else if (supa.direct && supa.direct.open) supa.direct.send(message);
-	else queueApply(applyArgs(message.c || null, message.type === "clear"), supaResync);
+	else queueApply(applyArgs(message.c), supaResync);
 }
 
 /* 방장: P2P 접속을 받을 준비. 안 되면 조용히 Supabase 만 씀 */
@@ -1341,7 +1294,7 @@ function saveOnLeave() {
 		method: "POST",
 		keepalive: true,
 		headers: { "apikey": SUPABASE_KEY, "Content-Type": "application/json" },
-		body: JSON.stringify(applyArgs(encodeCells(list), false))
+		body: JSON.stringify(applyArgs(encodeCells(list)))
 	}).catch(function () {});
 }
 
@@ -1517,7 +1470,6 @@ function bindMouse() {
 
 /* 도구줄 아이콘 (선 아이콘, 글자색을 따름) */
 var ICONS = {
-	trash: '<path d="M4 7h16M10 11v6M14 11v6M5 7l1 13h12l1-13M9 7V4h6v3"/>',
 	plus: '<path d="M12 5v14M5 12h14"/>',
 	folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 	enter: '<path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M4 12h11M11 8l4 4-4 4"/>',
@@ -1578,7 +1530,6 @@ function createToolbar() {
 	});
 	document.body.classList.toggle("dig", digMode);
 	addSep();
-	addButton("전체 되돌리기", clearAll, "dashed", "trash");
 
 	createRoomBar();
 }
